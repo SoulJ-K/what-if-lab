@@ -1,0 +1,14 @@
+# Python & Virtual Environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# macOS
+.DS_Store
+*.app/
+
+# Logs & Temp
+*.log
+/tmp/
