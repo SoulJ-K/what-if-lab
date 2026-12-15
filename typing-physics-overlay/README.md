@@ -1,7 +1,22 @@
-# 🌊❄️ typing-physics-overlay
+# 🌊❄️ typing-physics-overlay (macOS 전용)
 
 macOS(맥북) 화면 위에 투명하게 떠서, 평소처럼 타자를 칠 때마다 반응하는 2D 물리 엔진 기반 데스크톱 미니 오버레이 앱입니다.  
 빈 투명 영역은 뒤쪽 앱으로 클릭이 그대로 통과(Click-through)되어 문서 작업이나 코딩을 방해하지 않습니다.
+
+> ⚠️ **지원 환경**: macOS 전용 (Python 3 필요 · Windows 미지원)
+
+---
+
+## 🚀 다른 사람이 다운받아 바로 쓰는 방법 (가장 쉬움!)
+
+1. 이 GitHub 페이지 오른쪽 위 초록색 **`<> Code`** 버튼 클릭 → **`Download ZIP`** 클릭
+2. 다운받은 ZIP 파일의 압축을 풀고 `typing-physics-overlay` 폴더로 들어갑니다.
+3. 폴더 안의 **`설치하고_실행하기.command`** 파일을 **더블클릭**합니다.
+   - *(처음 실행 시 macOS 보안 경고가 뜨면 `우클릭 → 열기`로 실행해 주세요.)*
+   - 필요한 라이브러리 설치와 **`바다오버레이.app`** 생성·실행이 한 번에 자동으로 끝납니다!
+4. 실행 후 **화면 오른쪽 아래 거북이 버튼**을 **우클릭**하면 `썰물 비우기 / 타자 감지 권한 설정 / 종료` 메뉴를 쓸 수 있습니다.
+
+---
 
 ## ✨ 포함된 두 가지 테마
 
@@ -21,25 +36,23 @@ macOS(맥북) 화면 위에 투명하게 떠서, 평소처럼 타자를 칠 때�
 
 ---
 
-## 🛠️ 설치 및 실행 방법 (macOS)
+## 💻 개발자용 터미널 실행 방법
 
 ```bash
-cd typing-physics-overlay
+git clone https://github.com/SoulJ-K/what-if-lab.git
+cd what-if-lab/typing-physics-overlay
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
+
+# 🌊 바다 오버레이 실행
+.venv/bin/python ocean_app.py
+
+# ❄️ 겨울 눈 오버레이 실행
+.venv/bin/python overlay_app.py
 ```
 
-- **🌊 바다 오버레이 실행**
-  ```bash
-  .venv/bin/python ocean_app.py
-  ```
-- **❄️ 겨울 눈 오버레이 실행**
-  ```bash
-  .venv/bin/python overlay_app.py
-  ```
-
-## ⚙️ 최초 1회 권한 안내 (macOS)
-다른 앱(브라우저, 메모장, 에디터 등)에서 치는 타자를 감지하려면 macOS의 **시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용(기기 제어 및 데이터 접근)**에서 사용 중인 터미널(또는 `Python`)의 스위치를 켜고 앱을 다시 실행해야 합니다.
+## ⚙️ 최초 1회 타자 감지 권한 안내 (macOS)
+다른 앱(브라우저, 메모장, 에디터 등)에서 치는 타자를 감지하려면 macOS의 **시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용(기기 제어 및 데이터 접근)**에서 **`바다오버레이`**와 **`Python`**의 스위치를 켜고 앱을 한 번 껐다 다시 실행해야 합니다.
 
 ## 🖼️ 이미지 커스터마이징
 `assets/` 폴더의 투명 PNG 이미지를 원하는 그림으로 교체하면 코드 수정 없이 바로 반영됩니다.
