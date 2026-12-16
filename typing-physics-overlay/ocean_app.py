@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """
 macOS 2D 물리 엔진 기반 투명 데스크톱 오버레이 미니 앱
-테마: 🌧️ 빗방울 -> 🌊 출렁이는 바다 -> 🐠 아기 물고기 & 🪼 해파리
+테마: 🌧️ 빗방울 -> 🌊 맑고 투명한 청록색 바다 -> 🐢 바다거북 & 🐬 돌고래
+
+[디자인 원칙]
+- 작업 화면 가독성 최우선: 수면 85~90% 투명, 깊은 곳 70~80% 투명 (라이트·다크 모드 모두 선명)
+- 파도 최고점 포함 최대 수위 125px 엄수, Dock 위 형성, 뒤쪽 화면 왜곡 없음
+- 물결 각도 기반 자연스러운 윤슬, 은은한 수중 카우스틱, 투명 빗방울·잔물결
+- 60FPS 유지, 별도 화면 캡처 권한 불필요
 
 [조작 방법]
-- 아무 앱에서나 타자를 치면 맑은 하늘색 빗방울이 떨어져 맥북 Dock 위로 출렁이는 바다가 차오릅니다.
-- 엔터(Enter) 키를 누르면 3D 클레이 아기 물고기(니모) 또는 아기 해파리가 바닷속에 퐁당! 생겨나 헤엄칩니다.
-- 수면 위로 마우스 커서를 휙 지나가면 실제 파도가 출렁이고 물보라가 튑니다.
-- 빈 투명 영역과 바닷물은 클릭이 뒤쪽 앱으로 그대로 통과(Click-through)됩니다.
-- 바닷속 물고기/해파리에 마우스를 올리고 드래그하면 잡아서 물 위로 던질 수 있습니다.
-- 화면 오른쪽 아래 물고기 버튼:
-  * 좌클릭: 빗방울 소나기 살짝 뿌리기
-  * 더블클릭: 바다생물(물고기/해파리) 1마리 퐁당 추가
-  * 드래그: 버튼 위치 이동
-  * 우클릭: 바닷물이 썰물처럼 쫙 빠지며 깔끔하게 비우기
-- 종료: Ctrl + Option + Q (전역 단축키) 또는 터미널에서 Ctrl + C
+- 일반 타자: 투명한 빗방울 1개가 떨어져 잔물결·물보라와 함께 수위가 서서히 상승
+- Enter 키: 사실적인 바다거북 또는 돌고래가 등장해 물속을 헤엄침
+- 마우스 커서 휙: 수면을 스치면 자연스러운 물결 발생
+- 드래그: 거북이·돌고래를 잡아서 던질 수 있음
+- 10분간 입력 없음: 썰물처럼 부드럽게 물이 빠짐
+- 화면 오른쪽 아래 거북이 버튼: 좌클릭(빗방울) / 더블클릭(생물 추가) / 우클릭(메뉴: 썰물·권한·종료)
+- 종료: 거북이 버튼 우클릭 > 종료, Ctrl + Option + Q, 또는 터미널 Ctrl + C
 """
 
 import atexit
@@ -36,7 +38,10 @@ from Cocoa import (
     NSApplicationActivationPolicyAccessory,
     NSBackingStoreBuffered,
     NSBezierPath,
+    NSBitmapImageRep,
+    NSCalibratedRGBColorSpace,
     NSColor,
+    NSCompositeCopy,
     NSEvent,
     NSEventMaskKeyDown,
     NSFloatingWindowLevel,
@@ -48,6 +53,7 @@ from Cocoa import (
     NSImage,
     NSMakePoint,
     NSMakeRect,
+    NSMakeSize,
     NSMenu,
     NSMenuItem,
     NSObject,
@@ -74,22 +80,23 @@ ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 
 IMAGE_PATHS = {
     "sea_turtle": os.path.join(ASSETS_DIR, "sea_turtle.png"),
-    "sea_whale": os.path.join(ASSETS_DIR, "sea_whale.png"),
+    "sea_dolphin": os.path.join(ASSETS_DIR, "sea_dolphin.png"),
 }
 
 FPS = 60.0
 GRAVITY = -620.0            # 물 밖(공중)에서의 중력
-TRIGGER_RADIUS = 20.0       # 화면 구석 버튼 반지름
+TRIGGER_RADIUS = 19.0       # 화면 구석 버튼 반지름
 MAX_CREATURES = 35          # 바다생물 최대 마리 수
 
-# 바다 수위 및 파도 물리 설정
+# 바다 수위 및 파도 물리 설정 (파도 최고점 포함 최대 125px 엄수)
 WAVE_BIN_WIDTH = 16.0       # 파도 시뮬레이션 간격 (px)
-MAX_WATER_HEIGHT = 125.0    # 바다 최대 수위 (화면 작업 방해 방지)
+MAX_WATER_HEIGHT = 125.0    # 파도 최고점 절대 상한 (px)
+MAX_MEAN_LEVEL = 112.0      # 평균 수위 상한 (파도 진폭 여유 확보)
 RAIN_RISE_PER_DROP = 0.04   # 빗방울 1개당 올라가는 수위 (1,000타 ≈ 40px)
-IDLE_DRAIN_SECONDS = 600.0  # 이 시간(초) 동안 타자가 없으면 썰물처럼 천천히 사라짐 (600초 = 10분)
+IDLE_DRAIN_SECONDS = 600.0  # 10분 무입력 시 자동 썰물 시작
 
 # 마우스 파도 효과 설정
-WIND_MIN_SPEED = 320.0
+WIND_MIN_SPEED = 140.0
 
 PID_FILE = "/tmp/ocean_overlay_app.pid"
 
@@ -136,77 +143,206 @@ def check_accessibility_permission() -> bool:
         return False
 
 
+def build_swim_frames(img, kind, num_frames=12, size=128):
+    """정지 PNG 1장에서 꼬리·지느러미가 실제로 움직이는 부드러운 애니메이션 프레임을 생성합니다."""
+    if img is None:
+        return []
+
+    src_rep = NSBitmapImageRep.alloc().initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel_(
+        None, size, size, 8, 4, True, False, NSCalibratedRGBColorSpace, 0, 0
+    )
+    ctx = NSGraphicsContext.graphicsContextWithBitmapImageRep_(src_rep)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.setCurrentContext_(ctx)
+    img.drawInRect_fromRect_operation_fraction_(
+        NSMakeRect(0, 0, size, size), NSZeroRect, NSCompositeCopy, 1.0
+    )
+    NSGraphicsContext.restoreGraphicsState()
+
+    src_bpr = src_rep.bytesPerRow()
+    src_bytes = bytes(src_rep.bitmapData()[: src_bpr * size])
+    inv_s = 1.0 / (size - 1)
+    frames = []
+
+    for f in range(num_frames):
+        phase = (math.tau * f) / num_frames
+        sin_p = math.sin(phase)
+        cos_p = math.cos(phase)
+
+        out_rep = NSBitmapImageRep.alloc().initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel_(
+            None, size, size, 8, 4, True, False, NSCalibratedRGBColorSpace, 0, 0
+        )
+        out_buf = out_rep.bitmapData()
+        out_bpr = out_rep.bytesPerRow()
+
+        for y in range(size):
+            v = y * inv_s  # 0.0(위) ~ 1.0(아래)
+            row_off = y * out_bpr
+            for x in range(size):
+                u = x * inv_s  # 0.0(꼬리·왼쪽) ~ 1.0(머리·오른쪽)
+                dx = 0.0
+                dy = 0.0
+
+                if kind == "sea_dolphin":
+                    # 머리·앞몸통(u >= 0.56)은 고정, 뒤쪽 몸통~꼬리지느러미가 위아래로 부드럽게 웨이브
+                    if u < 0.58:
+                        w = ((0.58 - u) / 0.58) ** 1.75
+                        dy = w * 11.5 * math.sin(phase - u * 4.5)
+                        dx = w * 2.0 * cos_p
+                else:
+                    # 바다거북: 등껍질·머리는 고정, 아래쪽 앞지느러미가 8자 젓기 + 뒷지느러미 살랑임
+                    if v > 0.48 and u > 0.30:
+                        wf = min(1.0, (v - 0.48) / 0.34) * min(1.0, (u - 0.30) / 0.25)
+                        wf = wf * wf
+                        dy = wf * 8.5 * sin_p
+                        dx = wf * 4.2 * cos_p
+                    elif u < 0.34 and v > 0.36:
+                        wr = ((0.34 - u) / 0.34) ** 1.5
+                        dy = wr * 5.0 * math.sin(phase - 1.6)
+
+                sx = x - dx
+                sy = y - dy
+                ix = int(sx)
+                iy = int(sy)
+                oi = row_off + x * 4
+
+                if 0 <= ix < size - 1 and 0 <= iy < size - 1:
+                    fx = sx - ix
+                    fy = sy - iy
+                    w00 = (1.0 - fx) * (1.0 - fy)
+                    w10 = fx * (1.0 - fy)
+                    w01 = (1.0 - fx) * fy
+                    w11 = fx * fy
+
+                    p00 = iy * src_bpr + ix * 4
+                    p10 = p00 + 4
+                    p01 = p00 + src_bpr
+                    p11 = p01 + 4
+
+                    out_buf[oi] = int(
+                        src_bytes[p00] * w00 + src_bytes[p10] * w10 + src_bytes[p01] * w01 + src_bytes[p11] * w11
+                    )
+                    out_buf[oi + 1] = int(
+                        src_bytes[p00 + 1] * w00 + src_bytes[p10 + 1] * w10 + src_bytes[p01 + 1] * w01 + src_bytes[p11 + 1] * w11
+                    )
+                    out_buf[oi + 2] = int(
+                        src_bytes[p00 + 2] * w00 + src_bytes[p10 + 2] * w10 + src_bytes[p01 + 2] * w01 + src_bytes[p11 + 2] * w11
+                    )
+                    out_buf[oi + 3] = int(
+                        src_bytes[p00 + 3] * w00 + src_bytes[p10 + 3] * w10 + src_bytes[p01 + 3] * w01 + src_bytes[p11 + 3] * w11
+                    )
+                else:
+                    out_buf[oi] = 0
+                    out_buf[oi + 1] = 0
+                    out_buf[oi + 2] = 0
+                    out_buf[oi + 3] = 0
+
+        frame_img = NSImage.alloc().initWithSize_(NSMakeSize(size, size))
+        frame_img.addRepresentation_(out_rep)
+        frames.append(frame_img)
+
+    return frames
+
+
 def load_assets() -> dict:
-    """assets 폴더에서 바다생물 투명 PNG 이미지를 불러옵니다."""
+    """assets 폴더에서 바다거북·돌고래 PNG를 불러오고 꼬리·지느러미 애니메이션 프레임을 미리 생성합니다."""
     loaded = {}
     for key, path in IMAGE_PATHS.items():
         if os.path.exists(path):
             img = NSImage.alloc().initWithContentsOfFile_(path)
             if img is not None:
                 loaded[key] = img
+                loaded[f"{key}_frames"] = build_swim_frames(img, key, num_frames=12, size=128)
     return loaded
 
 
 class Raindrop:
-    """하늘에서 떨어지는 맑은 하늘색 빗방울"""
+    """실제 물방울처럼 투명한 내부와 작은 반사광을 가진 빗방울"""
 
     __slots__ = ("x", "y", "vx", "vy", "scale")
 
     def __init__(self, x, y):
         self.x = x
         self.y = y
-        self.vx = random.uniform(-18.0, 18.0)
-        self.vy = random.uniform(-420.0, -320.0)
-        self.scale = random.uniform(0.75, 1.15)
+        self.vx = random.uniform(-14.0, 14.0)
+        self.vy = random.uniform(-430.0, -330.0)
+        self.scale = random.uniform(0.75, 1.08)
 
 
 class SplashDrop:
-    """빗방울이나 생물이 수면에 닿을 때 튀어 오르는 작은 물보라"""
+    """착수 순간 튀어 오르는 작고 투명한 물보라"""
 
     __slots__ = ("x", "y", "vx", "vy", "radius", "alpha")
 
-    def __init__(self, x, y, vx, vy, radius=2.5):
+    def __init__(self, x, y, vx, vy, radius=1.9):
         self.x = x
         self.y = y
         self.vx = vx
         self.vy = vy
         self.radius = radius
-        self.alpha = random.uniform(0.65, 0.90)
+        self.alpha = random.uniform(0.32, 0.55)
+
+
+class SurfaceRipple:
+    """빗방울 착수 시 수면에 은은하게 퍼지는 타원형 잔물결"""
+
+    __slots__ = ("x", "age", "duration", "max_rx", "alpha")
+
+    def __init__(self, x, max_rx=26.0):
+        self.x = x
+        self.age = 0.0
+        self.duration = random.uniform(0.38, 0.54)
+        self.max_rx = max_rx
+        self.alpha = 0.30
 
 
 class Bubble:
-    """바닷속에서 보글보글 올라오는 작은 물방울"""
+    """바닷속에서 조용히 올라오는 작고 투명한 기포"""
 
     __slots__ = ("x", "y", "vy", "radius", "wobble_phase", "alpha")
 
     def __init__(self, x, y):
         self.x = x
         self.y = y
-        self.vy = random.uniform(22.0, 48.0)
-        self.radius = random.uniform(2.0, 4.2)
+        self.vy = random.uniform(18.0, 38.0)
+        self.radius = random.uniform(1.5, 3.0)
         self.wobble_phase = random.uniform(0.0, math.tau)
-        self.alpha = random.uniform(0.45, 0.78)
+        self.alpha = random.uniform(0.22, 0.42)
 
 
 class SeaCreature:
-    """바닷속을 헤엄치고 둥둥 떠다니는 3D 클레이 바다생물 (pymunk 물리 객체)"""
+    """꼬리·지느러미 움직임과 자연스러운 곡선 유영을 하는 사실적인 바다거북·돌고래"""
 
     def __init__(self, body, shape, radius, kind):
         self.body = body
         self.shape = shape
         self.radius = radius
-        self.kind = kind  # "sea_turtle" (추후 "sea_whale" 추가)
-        self.facing_right = random.choice([True, False])
-        self.swim_dir = 1.0 if self.facing_right else -1.0
-        self.swim_speed = random.uniform(24.0, 46.0)
+        self.kind = kind  # "sea_turtle" 또는 "sea_dolphin"
+        init_dir = random.choice([1.0, -1.0])
+        self.swim_dir = init_dir            # +1.0 오른쪽, -1.0 왼쪽 (화면 밖에서 자연스럽게 전환)
+        self.facing_right = init_dir > 0
+        self.visual_tilt = 0.0              # 진행 벡터에 맞춘 부드러운 헤엄 기울기 (라디안)
+        self.anim_phase = random.uniform(0.0, math.tau)
+        self.swim_speed = (
+            random.uniform(18.0, 30.0)      # 거북이: 느긋하고 평화로운 유영
+            if kind == "sea_turtle"
+            else random.uniform(36.0, 54.0) # 돌고래: 경쾌하고 유려한 유영
+        )
+        self.stroke_freq = (
+            random.uniform(1.6, 2.2)        # 거북이 앞지느러미 젓기 속도
+            if kind == "sea_turtle"
+            else random.uniform(4.2, 5.4)   # 돌고래 꼬리 차기 속도
+        )
         self.phase = random.uniform(0.0, math.tau)
-        self.depth_ratio = random.uniform(0.30, 0.72)  # 수심 어느 높이를 선호할지
+        self.depth_ratio = random.uniform(0.26, 0.72)
         self.in_water = False
-        self.next_bubble_time = time.time() + random.uniform(1.0, 3.8)
+        self.submersion = 0.0               # 0.0(공중) ~ 1.0(완전 잠김)
+        self.next_breach_time = time.time() + random.uniform(10.0, 22.0)
+        self.next_bubble_time = time.time() + random.uniform(1.6, 4.8)
 
 
 class OceanOverlayView(NSView):
-    """투명 화면 위에 빗방울, 출렁이는 2중 파도 바다, 바다생물을 그리는 뷰"""
+    """투명 화면 위에 사실적인 청록색 바다, 윤슬, 카우스틱, 빗방울, 거북이·돌고래를 그리는 뷰"""
 
     def initWithFrame_window_(self, frame, window):
         self = objc.super(OceanOverlayView, self).initWithFrame_(frame)
@@ -219,16 +355,17 @@ class OceanOverlayView(NSView):
 
         self.raindrops = []
         self.splashes = []
+        self.ripples = []
         self.bubbles = []
         self.creatures = []
 
         self.elapsed_time = 0.0
         self.is_draining = False
-        self.drain_speed = 180.0        # 수동 우클릭은 빠르게(180), 자동 썰물은 천천히(28)
+        self.drain_speed = 180.0
         self.is_idle_drain = False
         self.last_activity_time = time.time()
 
-        # 하단 Dock 및 메뉴바를 제외한 실제 작업 영역 계산
+        # 하단 Dock 및 메뉴바를 제외한 실제 작업 영역 계산 (Dock을 절대 덮지 않음)
         screen = NSScreen.mainScreen()
         visible = screen.visibleFrame()
         self.dock_bottom = max(2.0, visible.origin.y - frame.origin.y)
@@ -242,14 +379,14 @@ class OceanOverlayView(NSView):
         # 출렁이는 1D 스프링 파도 시뮬레이션 배열
         self.ocean_width = self.wall_right - self.wall_left
         self.num_cols = max(24, int(math.ceil(self.ocean_width / WAVE_BIN_WIDTH)) + 1)
-        self.water_level = 0.0          # 현재 실제 바다 수위 (px)
-        self.target_water_level = 0.0   # 목표 바다 수위 (부드럽게 차오름)
+        self.water_level = 0.0
+        self.target_water_level = 0.0
         self.wave_y = [0.0] * self.num_cols
         self.wave_vy = [0.0] * self.num_cols
 
         # 트리거 버튼 초기 위치 (오른쪽 아래 Dock 위)
-        self.trigger_x = self.wall_right - 46.0
-        self.trigger_y = self.dock_bottom + 46.0
+        self.trigger_x = self.wall_right - 44.0
+        self.trigger_y = self.dock_bottom + 44.0
         self.trigger_hover = False
         self.dragging_trigger = False
         self.trigger_drag_start = None
@@ -265,8 +402,10 @@ class OceanOverlayView(NSView):
         self.last_drag_pos = None
         self.drag_velocity = (0.0, 0.0)
 
-        # 마우스 파도 계산용 이전 좌표
+        # 마우스 파도 계산용 이전 좌표 및 수면 진입 상태
         self.prev_global_mouse = None
+        self.mouse_in_water = False
+        self.last_ripple_time = 0.0
 
         # 클릭 투과 상태 캐시
         self._ignoring_mouse = True
@@ -291,13 +430,14 @@ class OceanOverlayView(NSView):
         floor_y = self.dock_bottom
         top_y = self.screen_top + 400.0
 
+        # 좌우 벽을 화면 밖 여유 위치(±70px)에 두어, 생물이 화면 밖으로 자연스럽게 나갔다 방향을 바꿔 돌아오게 함
         walls = [
-            pymunk.Segment(static_body, (w_left, floor_y), (w_right, floor_y), 4.0),
-            pymunk.Segment(static_body, (w_left, floor_y), (w_left, top_y), 4.0),
-            pymunk.Segment(static_body, (w_right, floor_y), (w_right, top_y), 4.0),
+            pymunk.Segment(static_body, (w_left - 80.0, floor_y), (w_right + 80.0, floor_y), 4.0),
+            pymunk.Segment(static_body, (w_left - 75.0, floor_y), (w_left - 75.0, top_y), 4.0),
+            pymunk.Segment(static_body, (w_right + 75.0, floor_y), (w_right + 75.0, top_y), 4.0),
         ]
         for wall in walls:
-            wall.elasticity = 0.55
+            wall.elasticity = 0.50
             wall.friction = 0.35
             self.space.add(wall)
 
@@ -305,60 +445,97 @@ class OceanOverlayView(NSView):
         idx = int((x - self.wall_left) / WAVE_BIN_WIDTH)
         return max(0, min(self.num_cols - 1, idx))
 
-    def _surface_y_at(self, x):
-        """특정 x 좌표에서의 실시간 파도 수면 y 좌표를 반환합니다."""
+    def _clamp_ocean_y(self, raw_y):
+        """파도 최고점 포함 최대 수위(dock_bottom + 125px)와 바닥(dock_bottom)을 엄수합니다."""
+        return max(self.dock_bottom, min(self.dock_bottom + MAX_WATER_HEIGHT, raw_y))
+
+    def _surface_y_at_col(self, idx):
+        """특정 열 인덱스의 자연스럽고 불규칙한 실시간 파도 수면 y 좌표를 반환합니다."""
         if self.water_level <= 0.5:
             return self.dock_bottom
-        idx = self._col_index(x)
-        ambient = 4.2 * math.sin(idx * 0.24 + self.elapsed_time * 1.9) + 1.8 * math.cos(
-            idx * 0.48 - self.elapsed_time * 1.3
+        t = self.elapsed_time
+        # 다중 주파수 합성으로 인공적이지 않고 부드러운 불규칙 물결 표현
+        ambient = (
+            3.2 * math.sin(idx * 0.21 + t * 1.45)
+            + 1.6 * math.cos(idx * 0.43 - t * 1.05)
+            + 0.8 * math.sin(idx * 0.77 + t * 2.15)
         )
-        return self.dock_bottom + self.water_level + self.wave_y[idx] + ambient
+        # 수위가 아주 낮을 때는 물결 진폭도 비례해서 부드럽게 축소
+        amp_scale = min(1.0, self.water_level / 18.0)
+        raw_y = self.dock_bottom + self.water_level + (self.wave_y[idx] + ambient) * amp_scale
+        return self._clamp_ocean_y(raw_y)
 
-    def _splash_wave(self, x, velocity_impulse, splash_count=3):
-        """수면에 충격을 주어 실제 파도가 퍼져 나가고 물보라가 튀게 합니다."""
+    def _surface_y_at(self, x):
+        return self._surface_y_at_col(self._col_index(x))
+
+    def _back_wave_y_at_col(self, idx):
+        """뒷쪽 깊이감 레이어의 위상차 물결 y 좌표 (최고점 125px 이하 엄수)."""
+        if self.water_level <= 0.5:
+            return self.dock_bottom
+        t = self.elapsed_time
+        amp_scale = min(1.0, self.water_level / 18.0)
+        swell = (
+            3.6 * math.sin(idx * 0.18 - t * 1.15 + 1.4)
+            + 1.4 * math.cos(idx * 0.39 + t * 0.85)
+        )
+        raw_y = (
+            self.dock_bottom
+            + self.water_level
+            + (2.5 + self.wave_y[idx] * 0.45 + swell) * amp_scale
+        )
+        return self._clamp_ocean_y(raw_y)
+
+    def _splash_wave(self, x, velocity_impulse, splash_count=2, ripple_size=22.0):
+        """수면에 충격을 주어 잔물결과 절제된 물보라를 만듭니다."""
         idx = self._col_index(x)
         self.wave_vy[idx] += velocity_impulse
         if idx > 0:
-            self.wave_vy[idx - 1] += velocity_impulse * 0.5
+            self.wave_vy[idx - 1] += velocity_impulse * 0.48
         if idx < self.num_cols - 1:
-            self.wave_vy[idx + 1] += velocity_impulse * 0.5
+            self.wave_vy[idx + 1] += velocity_impulse * 0.48
+
+        if self.water_level > 2.0:
+            self.ripples.append(SurfaceRipple(x, max_rx=ripple_size))
+            if len(self.ripples) > 24:
+                self.ripples = self.ripples[-24:]
 
         sy = self._surface_y_at(x)
         for _ in range(splash_count):
             self.splashes.append(
                 SplashDrop(
-                    x + random.uniform(-6.0, 6.0),
-                    sy + 2.0,
-                    vx=random.uniform(-95.0, 95.0),
-                    vy=random.uniform(75.0, 185.0),
-                    radius=random.uniform(1.8, 3.2),
+                    x + random.uniform(-4.5, 4.5),
+                    sy + 1.5,
+                    vx=random.uniform(-68.0, 68.0),
+                    vy=random.uniform(55.0, 130.0),
+                    radius=random.uniform(1.3, 2.2),
                 )
             )
+        if len(self.splashes) > 60:
+            self.splashes = self.splashes[-60:]
 
     def spawn_rain(self, count=1, x=None, y=None):
-        """맑은 하늘색 빗방울을 떨어뜨립니다."""
+        """투명한 빗방울을 화면 상단에서 떨어뜨립니다."""
         if self.is_draining:
             return
 
         for _ in range(count):
             rx = (
-                x + random.uniform(-35.0, 35.0)
+                x + random.uniform(-30.0, 30.0)
                 if x is not None
                 else random.uniform(self.wall_left + 16.0, self.wall_right - 16.0)
             )
             ry = (
-                y + random.uniform(-10.0, 18.0)
+                y + random.uniform(-10.0, 16.0)
                 if y is not None
                 else self.screen_top - random.uniform(4.0, 22.0)
             )
             self.raindrops.append(Raindrop(rx, ry))
 
-        if len(self.raindrops) > 180:
-            self.raindrops = self.raindrops[-180:]
+        if len(self.raindrops) > 150:
+            self.raindrops = self.raindrops[-150:]
 
     def spawn_creature(self, x=None, y=None):
-        """아기 거북이 또는 아기 고래를 바닷속으로 퐁당 떨어뜨립니다."""
+        """사실적인 바다거북 또는 돌고래를 등장시킵니다."""
         if self.is_draining:
             return
 
@@ -368,24 +545,34 @@ class OceanOverlayView(NSView):
                 self._release_drag()
             self.space.remove(oldest.shape, oldest.body)
 
-        kind = random.choice(["sea_turtle", "sea_whale"])
-        radius = random.uniform(14.0, 18.0) if kind == "sea_turtle" else random.uniform(17.5, 22.0)
-        mass = 1.4 if kind == "sea_turtle" else 1.8
+        kind = random.choice(["sea_turtle", "sea_dolphin"])
+        # 작업 화면을 가리지 않는 자연스러운 미니어처 크기
+        radius = (
+            random.uniform(18.0, 22.0)
+            if kind == "sea_turtle"
+            else random.uniform(21.0, 26.0)
+        )
+        mass = 1.5 if kind == "sea_turtle" else 1.8
 
         if x is None:
-            margin = radius + 40.0
+            margin = radius + 42.0
             x = random.uniform(self.wall_left + margin, self.wall_right - margin)
         if y is None:
-            y = min(self.screen_top - 40.0, self.dock_bottom + self.target_water_level + random.uniform(120.0, 220.0))
+            y = min(
+                self.screen_top - 40.0,
+                self.dock_bottom + self.target_water_level + random.uniform(110.0, 190.0),
+            )
 
         # 생물이 공처럼 뒤집어지지 않도록 회전 관성을 무한대(inf)로 고정
         body = pymunk.Body(mass, float("inf"))
         body.position = (x, y)
-        body.velocity = (random.uniform(-40.0, 40.0), random.uniform(-60.0, -10.0))
+        body.velocity = (random.uniform(-35.0, 35.0), random.uniform(-55.0, -10.0))
 
-        shape = pymunk.Circle(body, radius * 0.78)
-        shape.elasticity = 0.55
+        shape = pymunk.Circle(body, radius * 0.62)
+        shape.elasticity = 0.45
         shape.friction = 0.25
+        # 생물끼리 정면 충돌해 막히지 않고 앞뒤로 자연스럽게 스쳐 지나가도록 같은 그룹 지정
+        shape.filter = pymunk.ShapeFilter(group=1)
         self.space.add(body, shape)
 
         self.creatures.append(SeaCreature(body, shape, radius, kind))
@@ -393,14 +580,13 @@ class OceanOverlayView(NSView):
     def mark_activity(self):
         """타자 입력 등 활동이 감지되면 썰물 타이머를 초기화합니다."""
         self.last_activity_time = time.time()
-        # 자동 썰물로 빠지던 중 다시 타자를 치면 썰물을 멈추고 이어서 진행
         if self.is_draining and self.is_idle_drain:
             self.is_draining = False
             self.is_idle_drain = False
             self.target_water_level = self.water_level
 
     def trigger_drain_clear(self, idle=False):
-        """우클릭(빠른 썰물) 또는 무입력 10분 경과(느린 썰물) 시 바닷물이 빠지며 비워집니다."""
+        """우클릭(빠른 썰물) 또는 무입력 10분 경과(느린 썰물) 시 바닷물이 빠집니다."""
         if self.water_level <= 0.5 and not self.creatures and not self.raindrops:
             return
         if self.is_draining:
@@ -409,7 +595,7 @@ class OceanOverlayView(NSView):
         self._release_drag()
         self.is_draining = True
         self.is_idle_drain = idle
-        self.drain_speed = 28.0 if idle else 180.0
+        self.drain_speed = 26.0 if idle else 170.0
         self.target_water_level = 0.0
         self.raindrops.clear()
 
@@ -419,6 +605,7 @@ class OceanOverlayView(NSView):
         self.creatures.clear()
         self.bubbles.clear()
         self.splashes.clear()
+        self.ripples.clear()
         self.water_level = 0.0
         self.target_water_level = 0.0
         self.wave_y = [0.0] * self.num_cols
@@ -445,8 +632,7 @@ class OceanOverlayView(NSView):
         return None
 
     def _update_waves(self, dt):
-        """1D 스프링-질량 파도 물리 연산으로 실제 물결을 만듭니다."""
-        # 수위를 목표치로 부드럽게 이동
+        """1D 스프링-질량 파도 물리 연산으로 부드럽고 자연스러운 물결을 만듭니다."""
         if self.is_draining:
             self.water_level = max(0.0, self.water_level - self.drain_speed * dt)
             if self.water_level <= 0.5:
@@ -458,38 +644,37 @@ class OceanOverlayView(NSView):
         if self.water_level <= 0.5:
             return
 
-        tension = 120.0
-        damping = 4.2
-        spread = 0.24
+        tension = 105.0
+        damping = 4.6
+        spread = 0.22
 
         for i in range(self.num_cols):
             acc = -tension * self.wave_y[i] - damping * self.wave_vy[i]
             self.wave_vy[i] += acc * dt
             self.wave_y[i] += self.wave_vy[i] * dt
 
-        # 양옆 칸으로 파도 전파 (2회 반복으로 매끄럽게 확산)
         for _ in range(2):
             left_deltas = [0.0] * self.num_cols
             right_deltas = [0.0] * self.num_cols
             for i in range(self.num_cols):
                 if i > 0:
                     left_deltas[i] = spread * (self.wave_y[i] - self.wave_y[i - 1])
-                    self.wave_vy[i - 1] += left_deltas[i] * 12.0
+                    self.wave_vy[i - 1] += left_deltas[i] * 11.0
                 if i < self.num_cols - 1:
                     right_deltas[i] = spread * (self.wave_y[i] - self.wave_y[i + 1])
-                    self.wave_vy[i + 1] += right_deltas[i] * 12.0
+                    self.wave_vy[i + 1] += right_deltas[i] * 11.0
             for i in range(self.num_cols):
                 if i > 0:
                     self.wave_y[i - 1] += left_deltas[i]
                 if i < self.num_cols - 1:
                     self.wave_y[i + 1] += right_deltas[i]
 
-        # 과도한 파도 튀는 현상 방지
+        # 파도 진폭을 절제해 125px 상한과 작업 가독성을 함께 보호
         for i in range(self.num_cols):
-            self.wave_y[i] = max(-24.0, min(24.0, self.wave_y[i]))
+            self.wave_y[i] = max(-14.0, min(14.0, self.wave_y[i]))
 
     def _update_rain_and_effects(self, dt):
-        """빗방울 낙하, 수면 충돌(수위 상승+파도), 물보라 및 물방울 업데이트"""
+        """빗방울 낙하, 착수(수위 상승+잔물결+물보라), 기포 업데이트"""
         alive_rain = []
         for r in self.raindrops:
             r.x += r.vx * dt
@@ -500,96 +685,154 @@ class OceanOverlayView(NSView):
             if r.y <= sy + 2.0:
                 if not self.is_draining:
                     self.target_water_level = min(
-                        MAX_WATER_HEIGHT,
+                        MAX_MEAN_LEVEL,
                         self.target_water_level + RAIN_RISE_PER_DROP,
                     )
-                    self._splash_wave(r.x, -75.0, splash_count=2)
+                    self._splash_wave(r.x, -56.0, splash_count=2, ripple_size=20.0)
                 continue
 
             if r.y > self.dock_bottom - 20.0:
                 alive_rain.append(r)
         self.raindrops = alive_rain
 
-        # 물보라 업데이트
         alive_splashes = []
         for s in self.splashes:
             s.x += s.vx * dt
-            s.vy -= 480.0 * dt
+            s.vy -= 460.0 * dt
             s.y += s.vy * dt
-            s.alpha -= 1.8 * dt
-            if s.alpha > 0.05 and s.y > self.dock_bottom:
+            s.alpha -= 1.6 * dt
+            if s.alpha > 0.04 and s.y > self.dock_bottom:
                 alive_splashes.append(s)
         self.splashes = alive_splashes
 
-        # 바닷속 기포(물방울) 업데이트
+        alive_ripples = []
+        for rp in self.ripples:
+            rp.age += dt
+            if rp.age < rp.duration:
+                alive_ripples.append(rp)
+        self.ripples = alive_ripples
+
         alive_bubbles = []
         for b in self.bubbles:
             b.y += b.vy * dt
-            b.x += math.sin(self.elapsed_time * 4.5 + b.wobble_phase) * 14.0 * dt
+            b.x += math.sin(self.elapsed_time * 4.2 + b.wobble_phase) * 11.0 * dt
             if b.y < self._surface_y_at(b.x) - 3.0:
                 alive_bubbles.append(b)
         self.bubbles = alive_bubbles
 
     def _update_creatures(self, dt):
-        """바닷속 부력, 자연스러운 헤엄치기, 퐁당 입수 파도를 처리합니다."""
+        """꼬리·지느러미 애니메이션, 추진-활강, 돌고래 수면 점프, 화면 끝 자연 전환을 처리합니다."""
         now = time.time()
         t = self.elapsed_time
 
         for c in self.creatures:
-            if c == self.dragged_creature:
-                continue
-
             body = c.body
             cx, cy = body.position
             sy = self._surface_y_at(cx)
 
-            is_submerged = (self.water_level > 12.0) and (cy < sy - c.radius * 0.15)
+            # 잠긴 정도(0.0 ~ 1.0)
+            if self.water_level > 2.0:
+                raw_sub = (sy - (cy - c.radius * 0.55)) / (c.radius * 1.1)
+                c.submersion = max(0.0, min(1.0, raw_sub))
+            else:
+                c.submersion = 0.0
 
-            # 공중에서 수면으로 퐁당! 입수하는 순간 큰 물결
-            if is_submerged and not c.in_water and body.velocity.y < -80.0:
-                self._splash_wave(cx, -190.0, splash_count=5)
+            # 애니메이션 위상 진행 (속도가 빠를수록 꼬리·지느러미가 조금 더 활발하게 움직임)
+            speed_mag = math.hypot(body.velocity.x, body.velocity.y)
+            anim_boost = 0.75 + min(0.85, speed_mag / 95.0)
+            c.anim_phase = (c.anim_phase + dt * c.stroke_freq * anim_boost) % math.tau
+
+            if c == self.dragged_creature:
+                continue
+
+            is_submerged = c.submersion > 0.18
+            near_floor = cy <= self.dock_bottom + c.radius * 1.35
+
+            # 공중에서 수면으로 퐁당! 입수 시 잔물결과 물보라
+            if is_submerged and not c.in_water and body.velocity.y < -70.0:
+                self._splash_wave(cx, -120.0, splash_count=3, ripple_size=30.0)
+            # 돌고래가 수면 위로 살짝 뛰어오를 때도 작은 물보라
+            if not is_submerged and c.in_water and body.velocity.y > 75.0:
+                self._splash_wave(cx, 75.0, splash_count=2, ripple_size=24.0)
             c.in_water = is_submerged
 
+            # 1) 종이 뒤집기 제거: 화면 양끝 밖으로 완전히 빠져나간 뒤 방향을 바꿔 여유롭게 재진입
+            off_margin = c.radius * 2.1
+            if cx < self.wall_left - off_margin and c.swim_dir < 0:
+                c.swim_dir = 1.0
+                c.facing_right = True
+                c.depth_ratio = random.uniform(0.26, 0.72)
+                body.velocity = (abs(body.velocity.x) * 0.5, 0.0)
+            elif cx > self.wall_right + off_margin and c.swim_dir > 0:
+                c.swim_dir = -1.0
+                c.facing_right = False
+                c.depth_ratio = random.uniform(0.26, 0.72)
+                body.velocity = (-abs(body.velocity.x) * 0.5, 0.0)
+
+            # 2) 생물별 리듬감 있는 추진력
+            if c.kind == "sea_turtle":
+                # 거북이: 앞지느러미를 한 번 젓고(1.45) 느긋하게 활강(0.32)
+                stroke_power = 0.32 + 1.13 * (0.5 + 0.5 * math.sin(c.anim_phase)) ** 2
+                arc_amp = 7.0
+            else:
+                # 돌고래: 꼬리 차기와 연동된 탄력 있는 추진 + 완만한 곡선 유영
+                stroke_power = 0.60 + 0.75 * (0.5 + 0.5 * math.sin(c.anim_phase))
+                arc_amp = 15.0
+
             if is_submerged:
-                # 물속에서는 중력을 상쇄하고 선호 수심으로 부드럽게 부력 작용
-                target_y = self.dock_bottom + max(
-                    c.radius * 0.9,
-                    min(self.water_level - c.radius * 0.85, self.water_level * c.depth_ratio),
+                base_target = self.dock_bottom + max(
+                    c.radius * 0.65,
+                    min(self.water_level - c.radius * 0.70, self.water_level * c.depth_ratio),
                 )
-                bob = math.sin(t * 2.2 + c.phase) * 7.0
-                buoyancy_force = (-GRAVITY + (target_y + bob - cy) * 14.0) * body.mass
+                usable_amp = min(arc_amp, max(2.5, self.water_level * 0.22))
+                swim_arc = math.sin(t * 1.15 + c.phase) * usable_amp
+                target_y = base_target + swim_arc
+
+                buoyancy_force = (-GRAVITY + (target_y - cy) * 9.5) * body.mass
                 body.apply_force_at_local_point((0.0, buoyancy_force), (0.0, 0.0))
 
-                # 물속 저항 (부드럽게 유영)
-                body.velocity = (body.velocity.x * 0.94, body.velocity.y * 0.92)
-                body.angular_velocity *= 0.85
-                # 똑바로 세워지도록 각도 복원
-                body.angle *= 0.90
+                body.velocity = (body.velocity.x * 0.965, body.velocity.y * 0.935)
 
-                # 좌우 벽 근처에서 자연스럽게 방향 전환하며 헤엄침
-                if cx < self.wall_left + 70.0:
-                    c.swim_dir = 1.0
-                elif cx > self.wall_right - 70.0:
-                    c.swim_dir = -1.0
-                elif random.random() < 0.004:
-                    c.swim_dir *= -1.0
+                # 돌고래 가끔씩 우아한 낮은 수면 점프 (수위 34px 이상, 화면 중앙 부근일 때만)
+                if (
+                    c.kind == "sea_dolphin"
+                    and now >= c.next_breach_time
+                    and self.water_level >= 34.0
+                    and (self.wall_left + 140.0 < cx < self.wall_right - 140.0)
+                ):
+                    c.next_breach_time = now + random.uniform(12.0, 24.0)
+                    body.apply_impulse_at_local_point(
+                        (c.swim_dir * 65.0 * body.mass, 215.0 * body.mass), (0.0, 0.0)
+                    )
 
-                c.facing_right = c.swim_dir > 0
-                body.apply_force_at_local_point((c.swim_dir * c.swim_speed * body.mass * 2.2, 0.0), (0.0, 0.0))
-
-                # 가끔씩 귀여운 작은 물방울(기포) 보글보글
                 if now >= c.next_bubble_time:
-                    c.next_bubble_time = now + random.uniform(2.0, 5.5)
-                    self.bubbles.append(Bubble(cx + random.uniform(-8, 8), cy + c.radius * 0.4))
+                    c.next_bubble_time = now + random.uniform(2.6, 6.2)
+                    self.bubbles.append(Bubble(cx + random.uniform(-6, 6), cy + c.radius * 0.3))
+
+            if is_submerged or near_floor:
+                speed_scale = 2.0 if is_submerged else 1.35
+                if not is_submerged:
+                    body.velocity = (body.velocity.x * 0.95, body.velocity.y)
+                horiz_force = c.swim_dir * c.swim_speed * stroke_power * body.mass * speed_scale
+                body.apply_force_at_local_point((horiz_force, 0.0), (0.0, 0.0))
+
+            # 3) 실제 진행 벡터(vx, vy)를 따라 머리가 자연스럽게 위아래를 향하도록 보간
+            vx, vy = body.velocity
+            max_tilt = 0.22 if c.kind == "sea_turtle" else 0.42
+            raw_tilt = math.atan2(vy, max(32.0, abs(vx) * 1.25))
+            nod = math.cos(c.anim_phase) * (0.04 if c.kind == "sea_turtle" else 0.03)
+            target_tilt = max(-max_tilt, min(max_tilt, raw_tilt + nod))
+            c.visual_tilt += (target_tilt - c.visual_tilt) * min(1.0, dt * 7.5)
 
     def _apply_mouse_wave(self, mx, my):
-        """마우스 커서가 수면을 휙 지나가면 실제 파도가 출렁입니다."""
+        """마우스 커서가 수면을 스치면 끊기지 않고 한 줄기로 이어지는 부드러운 물결을 만듭니다."""
         if self.prev_global_mouse is None:
             self.prev_global_mouse = (mx, my)
             return
 
-        dx = mx - self.prev_global_mouse[0]
-        dy = my - self.prev_global_mouse[1]
+        prev_x, prev_y = self.prev_global_mouse
+        dx = mx - prev_x
+        dy = my - prev_y
         self.prev_global_mouse = (mx, my)
 
         if self.drag_joint is not None or self.dragging_trigger or self.water_level <= 4.0:
@@ -600,22 +843,53 @@ class OceanOverlayView(NSView):
             return
 
         sy = self._surface_y_at(mx)
-        if self.dock_bottom - 8.0 <= my <= sy + 35.0:
-            impulse = max(-220.0, min(220.0, (dy * 3.5) - (abs(dx) * 2.2)))
-            self._splash_wave(mx, impulse, splash_count=2)
+        in_surface_band = self.dock_bottom - 8.0 <= my <= sy + 36.0
+        if not in_surface_band:
+            self.mouse_in_water = False
+            return
 
-            # 근처 바다생물도 물살에 살짝 흔들림
-            for c in self.creatures:
-                cx, cy = c.body.position
-                dist = math.hypot(cx - mx, cy - my)
-                if dist < 110.0:
-                    falloff = 1.0 - (dist / 110.0)
-                    c.body.apply_impulse_at_local_point(
-                        (dx * 12.0 * falloff, dy * 8.0 * falloff), (0.0, 0.0)
-                    )
+        now = time.time()
+        entered_now = not self.mouse_in_water
+        self.mouse_in_water = True
+
+        # 1) 이전 위치부터 현재 위치까지 지나간 모든 물결 칸에 연속으로 부드러운 힘 전달
+        c0 = self._col_index(prev_x)
+        c1 = self._col_index(mx)
+        lo, hi = (c0, c1) if c0 <= c1 else (c1, c0)
+
+        base_impulse = max(-140.0, min(140.0, dy * 2.2 - abs(dx) * 1.35))
+        for col in range(max(0, lo - 2), min(self.num_cols, hi + 3)):
+            if lo <= col <= hi:
+                weight = 1.0
+            else:
+                dist = (lo - col) if col < lo else (col - hi)
+                weight = 0.55 if dist == 1 else 0.25
+            self.wave_vy[col] += base_impulse * weight
+
+        # 2) 수면에 처음 닿는 순간(또는 0.22초 이상 간격): 원형 파문 + 물보라
+        if entered_now or (now - self.last_ripple_time >= 0.22 and speed >= 260.0):
+            self.last_ripple_time = now
+            self.ripples.append(SurfaceRipple(mx, max_rx=32.0))
+            if len(self.ripples) > 24:
+                self.ripples = self.ripples[-24:]
+
+        # 3) 스치는 동안 마우스 방향을 따라 자연스럽게 튀어 오르는 물보라 방울 유지
+        drop_count = 3 if entered_now else (2 if speed >= 340.0 else 1)
+        for _ in range(drop_count):
+            self.splashes.append(
+                SplashDrop(
+                    mx + random.uniform(-6.0, 6.0),
+                    sy + 1.5,
+                    vx=max(-160.0, min(160.0, dx * 4.5 + random.uniform(-45.0, 45.0))),
+                    vy=random.uniform(55.0, 145.0),
+                    radius=random.uniform(1.4, 2.4),
+                )
+            )
+        if len(self.splashes) > 70:
+            self.splashes = self.splashes[-70:]
 
     def _update_click_through(self, mx, my):
-        """마우스가 바다생물이나 버튼 위에 있을 때만 클릭을 받고, 빈 공간과 바닷물은 통과시킵니다."""
+        """마우스가 생물이나 버튼 위에 있을 때만 클릭을 받고, 빈 공간·바닷물·Dock은 통과시킵니다."""
         self.trigger_hover = self._is_point_in_trigger(mx, my)
 
         should_capture = (
@@ -637,7 +911,6 @@ class OceanOverlayView(NSView):
         if not self.has_accessibility and int(time.time() * 2) % 6 == 0:
             self.has_accessibility = check_accessibility_permission()
 
-        # 일정 시간(10분) 이상 타자가 없으면 자연스러운 썰물 시작
         if (
             not self.is_draining
             and (self.water_level > 0.5 or self.creatures)
@@ -674,6 +947,7 @@ class OceanOverlayView(NSView):
         mx, my = pt.x, pt.y
 
         if self._is_point_in_trigger(mx, my):
+            self.mark_activity()
             if event.clickCount() == 2:
                 self.spawn_creature()
                 self.dragging_trigger = False
@@ -685,6 +959,7 @@ class OceanOverlayView(NSView):
 
         c = self._find_creature_at(mx, my, radius=8.0)
         if c is not None:
+            self.mark_activity()
             self.mouse_body.position = (mx, my)
             self.mouse_body.velocity = (0.0, 0.0)
             self.drag_joint = pymunk.PivotJoint(
@@ -744,7 +1019,7 @@ class OceanOverlayView(NSView):
         menu.addItem_(item_rain)
 
         item_creature = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "🐢 거북이 · 고래 퐁당", "spawnCreature:", ""
+            "🐢 거북이 · 돌고래 퐁당", "spawnCreature:", ""
         )
         item_creature.setTarget_(self.menu_delegate)
         menu.addItem_(item_creature)
@@ -795,106 +1070,244 @@ class OceanOverlayView(NSView):
             self.last_drag_pos = None
 
     # ------------------------------------------------------------------------
-    # 화면 그리기: 뒷파도 -> 바다생물 & 기포 -> 앞 투명 파도 -> 빗방울 & 물보라 -> 버튼
+    # 화면 그리기: 뒷파도 -> 기포 & 거북이/돌고래 -> 앞 투명 청록 바다 & 카우스틱 & 윤슬 -> 빗방울 -> 버튼
     # ------------------------------------------------------------------------
     def drawRect_(self, rect):
         NSColor.clearColor().set()
         NSBezierPath.fillRect_(rect)
 
-        # 1) 뒷쪽 파도 레이어
+        # 1) 뒷쪽 깊이감 물결 레이어 (매우 투명)
         self._draw_back_ocean()
 
-        # 2) 바닷속 기포 & 바다생물
+        # 2) 수중 기포 & 잠긴 바다생물
         self._draw_bubbles()
         for c in self.creatures:
-            self._draw_creature(c)
+            if c.submersion >= 0.4:
+                self._draw_creature(c)
 
-        # 3) 앞쪽 투명 아쿠아 파도 레이어 (생물이 진짜 물속에 잠긴 느낌!)
-        self._draw_front_ocean()
+        # 3) 앞쪽 맑은 청록 바다 + 수중 카우스틱 + 물결 각도 윤슬 + 수면 잔물결
+        self._draw_front_ocean_and_lighting()
 
-        # 4) 빗방울 & 수면 물보라
+        # 4) 수면 위로 뛰어오른(또는 드래그 중인) 바다생물
+        for c in self.creatures:
+            if c.submersion < 0.4:
+                self._draw_creature(c)
+
+        # 5) 투명 빗방울 & 작은 물보라
         self._draw_raindrops()
         self._draw_splashes()
 
-        # 5) 오른쪽 아래 물고기 버튼
+        # 6) 오른쪽 아래 거북이 버튼
         self._draw_trigger_button()
+
+    def _build_smooth_wave_path(self, pts, close_to_bottom=True):
+        """부드러운 2차 베지어 곡선으로 물결 경로를 생성합니다."""
+        path = NSBezierPath.bezierPath()
+        if close_to_bottom:
+            path.moveToPoint_(NSMakePoint(self.wall_left, self.dock_bottom))
+            path.lineToPoint_(NSMakePoint(pts[0][0], pts[0][1]))
+        else:
+            path.moveToPoint_(NSMakePoint(pts[0][0], pts[0][1]))
+
+        for i in range(1, len(pts) - 1):
+            mx = (pts[i][0] + pts[i + 1][0]) * 0.5
+            my = (pts[i][1] + pts[i + 1][1]) * 0.5
+            path.curveToPoint_controlPoint1_controlPoint2_(
+                NSMakePoint(mx, my),
+                NSMakePoint(pts[i][0], pts[i][1]),
+                NSMakePoint(pts[i][0], pts[i][1]),
+            )
+
+        path.lineToPoint_(NSMakePoint(pts[-1][0], pts[-1][1]))
+        if close_to_bottom:
+            path.lineToPoint_(NSMakePoint(self.wall_right, self.dock_bottom))
+            path.closePath()
+        return path
 
     def _draw_back_ocean(self):
         if self.water_level <= 0.5:
             return
-        base_y = self.dock_bottom
-        t = self.elapsed_time
-
-        path = NSBezierPath.bezierPath()
-        path.moveToPoint_(NSMakePoint(self.wall_left, base_y))
-        for i in range(self.num_cols):
-            x = min(self.wall_right, self.wall_left + i * WAVE_BIN_WIDTH)
-            wy = (
-                base_y
-                + self.water_level
-                + 4.0
-                + self.wave_y[i] * 0.55
-                + 5.0 * math.sin(i * 0.22 - t * 1.4 + 1.5)
-            )
-            path.lineToPoint_(NSMakePoint(x, wy))
-        path.lineToPoint_(NSMakePoint(self.wall_right, base_y))
-        path.closePath()
-
-        NSColor.colorWithCalibratedRed_green_blue_alpha_(0.14, 0.64, 0.92, 0.28).setFill()
-        path.fill()
-
-    def _draw_front_ocean(self):
-        if self.water_level <= 0.5:
-            return
-        base_y = self.dock_bottom
         pts = [
-            (
-                min(self.wall_right, self.wall_left + i * WAVE_BIN_WIDTH),
-                self._surface_y_at(self.wall_left + i * WAVE_BIN_WIDTH),
-            )
+            (min(self.wall_right, self.wall_left + i * WAVE_BIN_WIDTH), self._back_wave_y_at_col(i))
             for i in range(self.num_cols)
         ]
+        path = self._build_smooth_wave_path(pts, close_to_bottom=True)
+        # 최종 중첩 투명도(수면 85~90%, 깊은 곳 70~80% 투명)를 맞추기 위한 은은한 뒷레이어
+        top_c = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.08, 0.45, 0.54, 0.05)
+        bot_c = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.03, 0.24, 0.34, 0.09)
+        grad = NSGradient.alloc().initWithStartingColor_endingColor_(bot_c, top_c)
+        grad.drawInBezierPath_angle_(path, 90.0)
 
-        fill_path = NSBezierPath.bezierPath()
-        fill_path.moveToPoint_(NSMakePoint(self.wall_left, base_y))
-        fill_path.lineToPoint_(NSMakePoint(pts[0][0], pts[0][1]))
-        for i in range(1, len(pts) - 1):
-            mx = (pts[i][0] + pts[i + 1][0]) * 0.5
-            my = (pts[i][1] + pts[i + 1][1]) * 0.5
-            fill_path.curveToPoint_controlPoint1_controlPoint2_(
-                NSMakePoint(mx, my),
-                NSMakePoint(pts[i][0], pts[i][1]),
-                NSMakePoint(pts[i][0], pts[i][1]),
-            )
-        fill_path.lineToPoint_(NSMakePoint(pts[-1][0], pts[-1][1]))
-        fill_path.lineToPoint_(NSMakePoint(self.wall_right, base_y))
-        fill_path.closePath()
+    def _draw_front_ocean_and_lighting(self):
+        if self.water_level <= 0.5:
+            return
 
-        top_c = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.20, 0.77, 0.98, 0.36)
-        bot_c = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.05, 0.48, 0.82, 0.56)
+        pts = [
+            (min(self.wall_right, self.wall_left + i * WAVE_BIN_WIDTH), self._surface_y_at_col(i))
+            for i in range(self.num_cols)
+        ]
+        fill_path = self._build_smooth_wave_path(pts, close_to_bottom=True)
+
+        # 1) 맑고 투명한 청록색 깊이 그라데이션
+        #    뒷레이어와 중첩 시 수면 약 87% 투명(alpha 0.13), 깊은 곳 약 74% 투명(alpha 0.26)
+        top_c = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.14, 0.60, 0.68, 0.08)
+        bot_c = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.03, 0.28, 0.38, 0.19)
         grad = NSGradient.alloc().initWithStartingColor_endingColor_(bot_c, top_c)
         grad.drawInBezierPath_angle_(fill_path, 90.0)
 
-        # 수면 반짝임 하이라이트 선
-        surf_path = NSBezierPath.bezierPath()
-        surf_path.moveToPoint_(NSMakePoint(pts[0][0], pts[0][1]))
-        for i in range(1, len(pts) - 1):
-            mx = (pts[i][0] + pts[i + 1][0]) * 0.5
-            my = (pts[i][1] + pts[i + 1][1]) * 0.5
-            surf_path.curveToPoint_controlPoint1_controlPoint2_(
-                NSMakePoint(mx, my),
-                NSMakePoint(pts[i][0], pts[i][1]),
-                NSMakePoint(pts[i][0], pts[i][1]),
+        # 2) 수중 카우스틱(물결 빛 무늬) & 은은한 수중 빛줄기 — 물 영역 내부로만 클리핑
+        if self.water_level >= 10.0:
+            ctx = NSGraphicsContext.currentContext()
+            ctx.saveGraphicsState()
+            fill_path.addClip()
+            self._draw_underwater_caustics(pts)
+            ctx.restoreGraphicsState()
+
+        # 3) 수면 윤슬 (기존의 균일하고 굵은 흰 선 제거 -> 물결 각도별 자연스러운 부분 반사)
+        self._draw_surface_glint(pts)
+
+        # 4) 빗방울 착수 잔물결 (은은한 타원형 수면 반사)
+        self._draw_surface_ripples()
+
+    def _draw_underwater_caustics(self, surface_pts):
+        """움직이는 물결에 맞춰 변화하는 은은한 수중 빛 굴절·카우스틱을 그립니다."""
+        t = self.elapsed_time
+        base_y = self.dock_bottom
+
+        # A) 아주 은은한 사선 수중 빛줄기 (과도한 번쩍임 없이 깊이감 부여)
+        beam_count = 4
+        span = self.ocean_width
+        for b in range(beam_count):
+            bx = self.wall_left + ((b + 0.35) / beam_count) * span + math.sin(t * 0.45 + b * 1.9) * 38.0
+            top_y = self._surface_y_at(bx)
+            bw_top = 26.0 + 8.0 * math.sin(t * 0.8 + b)
+            bw_bot = bw_top * 2.1
+            slant = 28.0
+
+            beam = NSBezierPath.bezierPath()
+            beam.moveToPoint_(NSMakePoint(bx - bw_top * 0.5, top_y))
+            beam.lineToPoint_(NSMakePoint(bx + bw_top * 0.5, top_y))
+            beam.lineToPoint_(NSMakePoint(bx + slant + bw_bot * 0.5, base_y))
+            beam.lineToPoint_(NSMakePoint(bx + slant - bw_bot * 0.5, base_y))
+            beam.closePath()
+
+            beam_alpha = 0.028 + 0.014 * (0.5 + 0.5 * math.sin(t * 1.1 + b * 2.3))
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                0.68, 0.96, 0.98, beam_alpha
+            ).setFill()
+            beam.fill()
+
+        # B) 물결과 연동되어 흔들리는 부드러운 카우스틱 빛 리본 2겹 (부드러운 외곽광 + 은은한 중심선)
+        layers = [
+            (0.68, 4.2, 0.036, 1.3, 0.070, 0.32, 1.55, 0.0),
+            (0.36, 5.0, 0.028, 1.6, 0.050, 0.25, -1.15, 2.2),
+        ]
+        for depth_ratio, glow_w, glow_a, core_w, core_a, freq, speed, phase in layers:
+            cpath = NSBezierPath.bezierPath()
+            started = False
+            for i in range(0, len(surface_pts), 2):
+                x, sy = surface_pts[i]
+                local_depth = max(0.0, sy - base_y)
+                if local_depth < 8.0:
+                    continue
+                wave_shift = self.wave_y[i] * 0.45
+                undulate = math.sin(i * freq + t * speed + phase) * (local_depth * 0.09)
+                cy = base_y + local_depth * depth_ratio + undulate + wave_shift * 0.3
+                pt = NSMakePoint(x, cy)
+                if not started:
+                    cpath.moveToPoint_(pt)
+                    started = True
+                else:
+                    cpath.lineToPoint_(pt)
+            if started:
+                NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                    0.56, 0.94, 0.98, glow_a
+                ).setStroke()
+                cpath.setLineWidth_(glow_w)
+                cpath.stroke()
+                NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                    0.76, 0.98, 1.0, core_a
+                ).setStroke()
+                cpath.setLineWidth_(core_w)
+                cpath.stroke()
+
+    def _draw_surface_glint(self, pts):
+        """물결의 기울기와 높이에 따라 빛이 부분적으로 반짝이는 실제 바다 윤슬을 그립니다."""
+        t = self.elapsed_time
+        mean_y = self.dock_bottom + self.water_level
+
+        # 1) 라이트·다크 모드 모두에서 수면 출렁임이 부드럽게 인지되는 얇은 청록 수면선
+        soft_edge = self._build_smooth_wave_path(pts, close_to_bottom=False)
+        NSColor.colorWithCalibratedRed_green_blue_alpha_(0.08, 0.46, 0.58, 0.24).setStroke()
+        soft_edge.setLineWidth_(1.1)
+        soft_edge.stroke()
+
+        # 2) 물결 각도 기반 윤슬(부분 반짝임) — 구간별로 강도와 두께가 자연스럽게 변화
+        for i in range(len(pts) - 1):
+            x0, y0 = pts[i]
+            x1, y1 = pts[i + 1]
+            dx = max(1.0, x1 - x0)
+            slope = (y1 - y0) / dx
+            y_mid = (y0 + y1) * 0.5
+
+            # 완만한 마루(crest)와 빛을 받는 살짝 기울어진 면에서 윤슬 강화
+            crest_boost = max(0.0, min(1.0, (y_mid - mean_y + 2.5) / 7.5))
+            angle_catch = max(0.0, 1.0 - abs(slope - 0.08) * 3.8)
+            shimmer = 0.5 + 0.5 * math.sin(i * 0.72 + t * 2.3) * math.cos(i * 0.31 - t * 1.4)
+
+            glint = angle_catch * (0.35 + 0.65 * crest_boost) * shimmer
+            if glint < 0.22:
+                continue
+
+            alpha = min(0.56, (glint - 0.18) * 0.72)
+            seg = NSBezierPath.bezierPath()
+            seg.moveToPoint_(NSMakePoint(x0, y0))
+            seg.lineToPoint_(NSMakePoint(x1, y1))
+            # 은은한 수면 반사광 + 얇은 윤슬 하이라이트
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.60, 0.95, 0.98, alpha * 0.32).setStroke()
+            seg.setLineWidth_(2.4 + glint * 1.4)
+            seg.stroke()
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.90, 0.99, 1.0, alpha).setStroke()
+            seg.setLineWidth_(0.9 + glint * 0.9)
+            seg.stroke()
+
+    def _draw_surface_ripples(self):
+        for rp in self.ripples:
+            prog = rp.age / rp.duration
+            rx = 5.0 + rp.max_rx * prog
+            ry = max(1.6, rx * 0.18)
+            fade = (1.0 - prog) * (1.0 - prog)
+            alpha = 0.46 * fade
+            if alpha <= 0.02:
+                continue
+            sy = self._surface_y_at(rp.x)
+
+            # 흰 화면에서도 선명하게 보이는 깊은 청록 잔물결 그림자 고리
+            shadow_ring = NSBezierPath.bezierPathWithOvalInRect_(
+                NSMakeRect(rp.x - rx, sy - ry * 0.6 - 0.8, rx * 2.0, ry * 2.0)
             )
-        surf_path.lineToPoint_(NSMakePoint(pts[-1][0], pts[-1][1]))
-        NSColor.colorWithCalibratedRed_green_blue_alpha_(0.78, 0.96, 1.0, 0.82).setStroke()
-        surf_path.setLineWidth_(2.0)
-        surf_path.stroke()
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.06, 0.44, 0.56, alpha * 0.80).setStroke()
+            shadow_ring.setLineWidth_(1.1)
+            shadow_ring.stroke()
+
+            # 어두운 화면에서 반짝이는 연한 아쿠아 하이라이트 고리
+            light_ring = NSBezierPath.bezierPathWithOvalInRect_(
+                NSMakeRect(rp.x - rx, sy - ry * 0.6 + 0.5, rx * 2.0, ry * 2.0)
+            )
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.84, 0.98, 1.0, alpha * 0.85).setStroke()
+            light_ring.setLineWidth_(0.9)
+            light_ring.stroke()
 
     def _draw_creature(self, c: SeaCreature):
+        """꼬리·지느러미 애니메이션 프레임으로 거북이·돌고래를 자연스럽게 렌더링합니다."""
         x, y = c.body.position
         r = c.radius
-        img = self.assets.get(c.kind)
+        frames = self.assets.get(f"{c.kind}_frames")
+        if frames:
+            idx = int((c.anim_phase / math.tau) * len(frames)) % len(frames)
+            img = frames[idx]
+        else:
+            img = self.assets.get(c.kind)
         if img is None:
             return
 
@@ -903,88 +1316,101 @@ class OceanOverlayView(NSView):
 
         tf = NSAffineTransform.transform()
         tf.translateXBy_yBy_(x, y)
-        # 뒤집어지지 않고, 헤엄치는 방향에 맞춰 ±12도 이내로만 자연스럽게 고개 기울기
-        vy = c.body.velocity.y
-        swim_tilt = max(-0.22, min(0.22, vy * 0.0018))
         if not c.facing_right:
             tf.scaleXBy_yBy_(-1.0, 1.0)
-        tf.rotateByRadians_(swim_tilt)
+        tf.rotateByRadians_(c.visual_tilt)
         tf.concat()
 
-        alpha = min(1.0, self.water_level / 20.0) if self.is_draining else 1.0
+        drain_fade = min(1.0, self.water_level / 20.0) if self.is_draining else 1.0
+        submerged_alpha = 0.94 - (c.submersion * 0.11)
         img.drawInRect_fromRect_operation_fraction_(
-            NSMakeRect(-r, -r, r * 2, r * 2), NSZeroRect, 2, alpha
+            NSMakeRect(-r, -r, r * 2, r * 2), NSZeroRect, 2, submerged_alpha * drain_fade
         )
         ctx.restoreGraphicsState()
 
     def _draw_raindrops(self):
+        """실제 물방울처럼 투명한 내부, 얇은 굴절 테두리, 작은 반사광으로 그립니다."""
         for r in self.raindrops:
             px, py = r.x, r.y
             s = r.scale
             drop = NSBezierPath.bezierPath()
-            drop.moveToPoint_(NSMakePoint(px, py + 11.0 * s))
+            drop.moveToPoint_(NSMakePoint(px, py + 10.0 * s))
             drop.curveToPoint_controlPoint1_controlPoint2_(
-                NSMakePoint(px, py - 5.0 * s),
-                NSMakePoint(px + 5.5 * s, py + 1.5 * s),
-                NSMakePoint(px + 5.0 * s, py - 5.0 * s),
+                NSMakePoint(px, py - 4.5 * s),
+                NSMakePoint(px + 4.4 * s, py + 1.2 * s),
+                NSMakePoint(px + 4.1 * s, py - 4.5 * s),
             )
             drop.curveToPoint_controlPoint1_controlPoint2_(
-                NSMakePoint(px, py + 11.0 * s),
-                NSMakePoint(px - 5.0 * s, py - 5.0 * s),
-                NSMakePoint(px - 5.5 * s, py + 1.5 * s),
+                NSMakePoint(px, py + 10.0 * s),
+                NSMakePoint(px - 4.1 * s, py - 4.5 * s),
+                NSMakePoint(px - 4.4 * s, py + 1.2 * s),
             )
             drop.closePath()
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.22, 0.68, 0.98, 0.78).setFill()
+
+            # 투명한 물방울 내부
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.48, 0.84, 0.92, 0.24).setFill()
             drop.fill()
 
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(1.0, 1.0, 1.0, 0.78).setFill()
+            # 얇은 유리빛 외곽 굴절선 (라이트·다크 모드 모두 선명)
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.22, 0.66, 0.78, 0.46).setStroke()
+            drop.setLineWidth_(0.85)
+            drop.stroke()
+
+            # 작은 반사광 하이라이트
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.95, 1.0, 1.0, 0.72).setFill()
             NSBezierPath.bezierPathWithOvalInRect_(
-                NSMakeRect(px - 1.8 * s, py - 1.2 * s, 1.8 * s, 3.2 * s)
+                NSMakeRect(px - 1.4 * s, py - 1.1 * s, 1.4 * s, 2.6 * s)
             ).fill()
 
     def _draw_splashes(self):
         for s in self.splashes:
+            rect = NSMakeRect(s.x - s.radius, s.y - s.radius, s.radius * 2, s.radius * 2)
+            path = NSBezierPath.bezierPathWithOvalInRect_(rect)
             NSColor.colorWithCalibratedRed_green_blue_alpha_(
-                0.45, 0.85, 1.0, s.alpha
+                0.55, 0.88, 0.95, s.alpha * 0.65
             ).setFill()
-            NSBezierPath.bezierPathWithOvalInRect_(
-                NSMakeRect(s.x - s.radius, s.y - s.radius, s.radius * 2, s.radius * 2)
-            ).fill()
+            path.fill()
+            # 흰 화면에서도 톡 튀는 물방울이 보이도록 얇은 청록 굴절 테두리 추가
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                0.10, 0.50, 0.62, s.alpha * 0.85
+            ).setStroke()
+            path.setLineWidth_(0.8)
+            path.stroke()
 
     def _draw_bubbles(self):
         for b in self.bubbles:
             NSColor.colorWithCalibratedRed_green_blue_alpha_(
-                1.0, 1.0, 1.0, b.alpha
+                0.85, 0.98, 1.0, b.alpha
             ).setStroke()
             bp = NSBezierPath.bezierPathWithOvalInRect_(
                 NSMakeRect(b.x - b.radius, b.y - b.radius, b.radius * 2, b.radius * 2)
             )
-            bp.setLineWidth_(1.1)
+            bp.setLineWidth_(0.85)
             bp.stroke()
 
     def _draw_trigger_button(self):
         bx, by = self.trigger_x, self.trigger_y
-        r = TRIGGER_RADIUS + (2.0 if self.trigger_hover else 0.0)
+        r = TRIGGER_RADIUS + (1.5 if self.trigger_hover else 0.0)
 
-        bg_alpha = 0.92 if self.trigger_hover else 0.76
-        NSColor.colorWithCalibratedRed_green_blue_alpha_(0.08, 0.25, 0.42, bg_alpha).setFill()
+        bg_alpha = 0.84 if self.trigger_hover else 0.56
+        NSColor.colorWithCalibratedRed_green_blue_alpha_(0.05, 0.22, 0.30, bg_alpha).setFill()
         btn_path = NSBezierPath.bezierPathWithOvalInRect_(
             NSMakeRect(bx - r, by - r, r * 2, r * 2)
         )
         btn_path.fill()
 
-        NSColor.colorWithCalibratedRed_green_blue_alpha_(0.65, 0.92, 1.0, 0.55).setStroke()
-        btn_path.setLineWidth_(1.5)
+        NSColor.colorWithCalibratedRed_green_blue_alpha_(0.62, 0.90, 0.96, 0.42).setStroke()
+        btn_path.setLineWidth_(1.2)
         btn_path.stroke()
 
         btn_img = self.assets.get("sea_turtle")
         if btn_img is not None:
-            ir = r * 0.78
+            ir = r * 0.82
             btn_img.drawInRect_fromRect_operation_fraction_(
                 NSMakeRect(bx - ir, by - ir, ir * 2, ir * 2),
                 NSZeroRect,
                 2,
-                1.0,
+                0.95,
             )
 
         if self.trigger_hover:
@@ -1006,7 +1432,7 @@ class OceanOverlayView(NSView):
             box_x = min(self.wall_right - box_w - 10.0, max(self.wall_left + 10.0, bx - box_w / 2.0))
             box_y = by + r + 10.0
 
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.06, 0.16, 0.28, 0.90).setFill()
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.05, 0.16, 0.24, 0.88).setFill()
             tip_rect = NSMakeRect(box_x, box_y, box_w, box_h)
             NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(tip_rect, 8.0, 8.0).fill()
 
@@ -1017,7 +1443,7 @@ class OceanOverlayView(NSView):
 
 
 class StatusMenuDelegate(NSObject):
-    """맥북 상단 메뉴바(시계 옆) 🌊 아이콘 클릭 시 동작을 처리합니다."""
+    """우클릭 메뉴 및 상단 메뉴바 동작을 처리합니다."""
 
     def initWithView_(self, view):
         self = objc.super(StatusMenuDelegate, self).init()
@@ -1028,7 +1454,7 @@ class StatusMenuDelegate(NSObject):
 
     def spawnRain_(self, sender):
         self.view.mark_activity()
-        self.view.spawn_rain(count=12)
+        self.view.spawn_rain(count=10)
 
     def spawnCreature_(self, sender):
         self.view.mark_activity()
@@ -1076,9 +1502,7 @@ class OceanOverlayApp:
         self.window.setContentView_(self.view)
         self.window.orderFrontRegardless()
 
-        # 맥북 상단 메뉴바 아이콘 및 드롭다운 메뉴 등록
         self._setup_status_bar()
-
         self._register_keyboard_monitors()
 
         self.timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
@@ -1103,7 +1527,7 @@ class OceanOverlayApp:
         menu.addItem_(item_rain)
 
         item_creature = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "🐢 거북이 · 고래 퐁당", "spawnCreature:", ""
+            "🐢 거북이 · 돌고래 퐁당", "spawnCreature:", ""
         )
         item_creature.setTarget_(self.menu_delegate)
         menu.addItem_(item_creature)
@@ -1144,10 +1568,9 @@ class OceanOverlayApp:
             NSApp.terminate_(None)
             return
 
-        # 활동 시각 갱신 (10분 무입력 썰물 타이머 리셋)
         self.view.mark_activity()
 
-        # Enter(Return=36, NumPad Enter=76) -> 아기 거북이 퐁당!
+        # Enter(Return=36, NumPad Enter=76) -> 바다거북 또는 돌고래 등장!
         if key_code in (36, 76):
             self.view.spawn_creature()
         else:
@@ -1170,31 +1593,27 @@ class OceanOverlayApp:
 
     def run(self):
         print("=" * 64)
-        print("🌊 타자 연동 빗방울 -> 출렁이는 바다 -> 바다생물 오버레이 실행 중!")
+        print("🌊 투명 청록색 바다 & 거북이·돌고래 오버레이 실행 중!")
         print("=" * 64)
         if not self.view.has_accessibility:
             print("⚠️  [권한 안내] macOS [시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용]에서")
-            print("   터미널 권한을 허용해 주세요.")
+            print("   바다오버레이 및 Python 권한을 허용해 주세요.")
         else:
             print("✅ 전역 키보드 감지 권한 확인 완료! 아무 곳에서나 타자를 쳐 보세요.")
         print("")
-        print("• 일반 타자: 맑은 하늘색 빗방울이 떨어지며 바다 수위가 차오름")
-        print("• 엔터(Enter) 키: 아기 물고기(니모) / 해파리가 바닷속에 퐁당!")
-        print("• 마우스로 수면을 휙 스치기: 실제 파도가 출렁이고 물보라가 튐")
-        print("• 물고기/해파리 드래그: 잡아서 물 위로 던질 수 있음")
-        print("• 버튼 좌클릭: 빗방울 / 더블클릭: 바다생물 / 우클릭: 썰물 비우기")
-        print("• 종료: Ctrl + Option + Q 또는 터미널에서 Ctrl + C")
+        print("• 일반 타자: 투명한 빗방울 1개가 떨어지며 바다가 서서히 차오름 (최대 125px)")
+        print("• 엔터(Enter) 키: 바다거북 / 돌고래가 등장해 헤엄침")
+        print("• 마우스로 수면 스치기: 자연스러운 물결 발생")
+        print("• 거북이 버튼 우클릭: 썰물 비우기 / 권한 설정 / 종료 메뉴")
         print("=" * 64)
 
-        # 시작 시 빗방울 4방울만 살포시 내려오며 낮은 물결부터 시작
         self.view.spawn_rain(count=4)
-
         self.app.run()
 
 
 if __name__ == "__main__":
     if not acquire_single_instance_lock():
-        print("🌊 바다 오버레이가 이미 실행 중입니다! 상단 메뉴바의 🌊 아이콘을 확인해 주세요.")
+        print("🌊 바다 오버레이가 이미 실행 중입니다! 거북이 버튼 우클릭 메뉴를 확인해 주세요.")
         sys.exit(0)
     overlay = OceanOverlayApp()
     overlay.run()
