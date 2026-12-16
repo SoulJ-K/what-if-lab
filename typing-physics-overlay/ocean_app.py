@@ -1,61 +1,53 @@
 #!/usr/bin/env python3
 """
-macOS 2D 물리 엔진 기반 투명 데스크톱 오버레이 미니 앱
-테마: 🌧️ 빗방울 -> 🌊 맑고 투명한 청록색 바다 -> 🐢 바다거북 & 🐬 돌고래
+macOS 2D 물리 엔진 기반 통합 투명 데스크톱 오버레이 앱
+지원 테마: 🌊 바다(거북이·돌고래) / ❄️ 눈(눈더미·미니 눈사람) — 재시작 없이 실시간 전환
 
-[디자인 원칙]
-- 작업 화면 가독성 최우선: 수면 85~90% 투명, 깊은 곳 70~80% 투명 (라이트·다크 모드 모두 선명)
-- 파도 최고점 포함 최대 수위 125px 엄수, Dock 위 형성, 뒤쪽 화면 왜곡 없음
-- 물결 각도 기반 자연스러운 윤슬, 은은한 수중 카우스틱, 투명 빗방울·잔물결
-- 60FPS 유지, 별도 화면 캡처 권한 불필요
-
-[조작 방법]
-- 일반 타자: 투명한 빗방울 1개가 떨어져 잔물결·물보라와 함께 수위가 서서히 상승
-- Enter 키: 사실적인 바다거북 또는 돌고래가 등장해 물속을 헤엄침
-- 마우스 커서 휙: 수면을 스치면 자연스러운 물결 발생
-- 드래그: 거북이·돌고래를 잡아서 던질 수 있음
-- 10분간 입력 없음: 썰물처럼 부드럽게 물이 빠짐
-- 화면 오른쪽 아래 거북이 버튼: 좌클릭(빗방울) / 더블클릭(생물 추가) / 우클릭(메뉴: 썰물·권한·종료)
-- 종료: 거북이 버튼 우클릭 > 종료, Ctrl + Option + Q, 또는 터미널 Ctrl + C
+[핵심 원칙]
+- 키보드 입력 내용(문자)은 절대 읽거나 저장·전송하지 않습니다 (keyCode / modifierFlags만 확인).
+- 작업 집중 모드(Focus Mode)에서는 모든 오버레이 영역(생물/눈사람 포함)이 클릭 투과됩니다.
+- 적응형 타이머(60FPS / 30FPS / 2Hz 정적 무재그리기) + 변경 영역(Dirty-Rect) 부분 렌더링으로 CPU를 절약합니다.
+- 화면 해상도/모니터/Dock 변경, 잠자기/깨우기, 화면 잠금/해제 시 자동으로 안전하게 대응합니다.
 """
 
-import atexit
+from __future__ import annotations
+
+import argparse
 import ctypes
+import fcntl
 import math
 import os
-import random
 import signal
 import subprocess
 import sys
 import time
+import traceback
+from typing import Any
 
 import objc
-import pymunk
 from Cocoa import (
-    NSAffineTransform,
     NSApp,
     NSApplication,
     NSApplicationActivationPolicyAccessory,
+    NSApplicationDidChangeScreenParametersNotification,
     NSBackingStoreBuffered,
     NSBezierPath,
-    NSBitmapImageRep,
-    NSCalibratedRGBColorSpace,
     NSColor,
-    NSCompositeCopy,
+    NSControlStateValueOff,
+    NSControlStateValueOn,
+    NSDistributedNotificationCenter,
     NSEvent,
     NSEventMaskKeyDown,
     NSFloatingWindowLevel,
     NSFont,
     NSFontAttributeName,
     NSForegroundColorAttributeName,
-    NSGradient,
-    NSGraphicsContext,
-    NSImage,
+    NSIntersectsRect,
     NSMakePoint,
     NSMakeRect,
-    NSMakeSize,
     NSMenu,
     NSMenuItem,
+    NSNotificationCenter,
     NSObject,
     NSScreen,
     NSStatusBar,
@@ -68,69 +60,125 @@ from Cocoa import (
     NSWindowCollectionBehaviorIgnoresCycle,
     NSWindowCollectionBehaviorStationary,
     NSWindowStyleMaskBorderless,
+    NSWorkspace,
+    NSWorkspaceDidWakeNotification,
+    NSWorkspaceWillSleepNotification,
     NSZeroRect,
+)
+
+from settings import (
+    AppSettings,
+    ScreenGeometry,
+    load_settings,
+    save_settings,
+    sync_launch_agent,
 )
 
 
 # ============================================================================
-# 1. 기본 설정
+# 1. 기본 상수 및 경로
 # ============================================================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
+LOCK_FILE = "/tmp/typing_physics_overlay.lock"
 
-IMAGE_PATHS = {
-    "sea_turtle": os.path.join(ASSETS_DIR, "sea_turtle.png"),
-    "sea_dolphin": os.path.join(ASSETS_DIR, "sea_dolphin.png"),
+FIXED_DT = 1.0 / 60.0
+MAX_ACCUMULATOR = 0.08
+MAX_SUBSTEPS = 5
+
+CADENCE_INTERVALS = {
+    "active": 1.0 / 60.0,
+    "calm": 1.0 / 30.0,
+    "static": 0.5,  # 2 Hz housekeeping (ZERO redraws when truly static)
 }
 
-FPS = 60.0
-GRAVITY = -620.0            # 물 밖(공중)에서의 중력
-TRIGGER_RADIUS = 19.0       # 화면 구석 버튼 반지름
-MAX_CREATURES = 35          # 바다생물 최대 마리 수
+TRIGGER_RADIUS = 19.0
 
-# 바다 수위 및 파도 물리 설정 (파도 최고점 포함 최대 125px 엄수)
-WAVE_BIN_WIDTH = 16.0       # 파도 시뮬레이션 간격 (px)
-MAX_WATER_HEIGHT = 125.0    # 파도 최고점 절대 상한 (px)
-MAX_MEAN_LEVEL = 112.0      # 평균 수위 상한 (파도 진폭 여유 확보)
-RAIN_RISE_PER_DROP = 0.04   # 빗방울 1개당 올라가는 수위 (1,000타 ≈ 40px)
-IDLE_DRAIN_SECONDS = 600.0  # 10분 무입력 시 자동 썰물 시작
+OPACITY_PRESETS = [
+    ("100% (기본)", 1.0),
+    ("85%", 0.85),
+    ("70%", 0.70),
+    ("50%", 0.50),
+    ("35% (매우 은은하게)", 0.35),
+]
 
-# 마우스 파도 효과 설정
-WIND_MIN_SPEED = 140.0
+MAX_HEIGHT_PRESETS = [
+    ("125px (기본)", 125.0),
+    ("100px", 100.0),
+    ("80px", 80.0),
+    ("60px (낮게)", 60.0),
+]
 
-PID_FILE = "/tmp/ocean_overlay_app.pid"
+IDLE_DRAIN_PRESETS = [
+    ("끄기", 0),
+    ("3분", 180),
+    ("5분", 300),
+    ("10분 (기본)", 600),
+    ("30분", 1800),
+]
+
+MAX_CREATURES_PRESETS = [
+    ("6마리", 6),
+    ("12마리 (기본)", 12),
+    ("20마리", 20),
+]
 
 
-def acquire_single_instance_lock() -> bool:
-    """앱이 이미 실행 중이면 중복 실행을 막습니다."""
-    if os.path.exists(PID_FILE):
+# ============================================================================
+# 2. 크래시 안전 단일 인스턴스 락 (fcntl.flock)
+# ============================================================================
+class SingleInstanceLock:
+    """Ocean/Snow 테마 공통 단일 인스턴스 파일 락 (비정상 종료 시 OS가 자동 해제)."""
+
+    def __init__(self, lock_path: str = LOCK_FILE) -> None:
+        self.lock_path = lock_path
+        self._fd: int | None = None
+
+    def acquire(self) -> bool:
+        if self._fd is not None:
+            return True
+        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o644)
         try:
-            with open(PID_FILE, "r", encoding="utf-8") as f:
-                old_pid = int(f.read().strip())
-            os.kill(old_pid, 0)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
             return False
-        except (ValueError, ProcessLookupError, PermissionError, OSError):
-            pass
-
-    try:
-        with open(PID_FILE, "w", encoding="utf-8") as f:
-            f.write(str(os.getpid()))
-    except OSError:
-        pass
-
-    def _cleanup():
         try:
-            if os.path.exists(PID_FILE):
-                with open(PID_FILE, "r", encoding="utf-8") as f:
-                    if f.read().strip() == str(os.getpid()):
-                        os.remove(PID_FILE)
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, f"{os.getpid()}\n".encode("utf-8"))
+        except OSError:
+            pass
+        self._fd = fd
+        return True
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        fd = self._fd
+        self._fd = None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
         except OSError:
             pass
 
-    atexit.register(_cleanup)
-    return True
+    @property
+    def is_locked(self) -> bool:
+        return self._fd is not None
 
 
+def acquire_single_instance_lock(lock_path: str = LOCK_FILE) -> SingleInstanceLock | None:
+    lock = SingleInstanceLock(lock_path)
+    return lock if lock.acquire() else None
+
+
+# ============================================================================
+# 3. 시스템 유틸리티 (권한, 화면 좌표, 테마 생성, 자동 실행 경로)
+# ============================================================================
 def check_accessibility_permission() -> bool:
     """macOS 손쉬운 사용(Accessibility) 권한 허용 여부를 확인합니다."""
     try:
@@ -143,798 +191,498 @@ def check_accessibility_permission() -> bool:
         return False
 
 
-def build_swim_frames(img, kind, num_frames=12, size=128):
-    """정지 PNG 1장에서 꼬리·지느러미가 실제로 움직이는 부드러운 애니메이션 프레임을 생성합니다."""
-    if img is None:
-        return []
+def compute_screen_geometry(screen: Any = None) -> tuple[Any, ScreenGeometry]:
+    """주 모니터의 전체 프레임과 Dock을 제외한 작업 영역 좌표를 계산합니다."""
+    if screen is None:
+        screens = NSScreen.screens()
+        if screens and len(screens) > 0:
+            screen = screens[0]
+        else:
+            screen = NSScreen.mainScreen()
+    frame = screen.frame()
+    visible = screen.visibleFrame()
 
-    src_rep = NSBitmapImageRep.alloc().initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel_(
-        None, size, size, 8, 4, True, False, NSCalibratedRGBColorSpace, 0, 0
+    dock_bottom = max(2.0, float(visible.origin.y - frame.origin.y))
+    wall_left = max(0.0, float(visible.origin.x - frame.origin.x))
+    wall_right = min(
+        float(frame.size.width),
+        float((visible.origin.x + visible.size.width) - frame.origin.x),
     )
-    ctx = NSGraphicsContext.graphicsContextWithBitmapImageRep_(src_rep)
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.setCurrentContext_(ctx)
-    img.drawInRect_fromRect_operation_fraction_(
-        NSMakeRect(0, 0, size, size), NSZeroRect, NSCompositeCopy, 1.0
+    screen_top = float(frame.size.height)
+
+    geometry = ScreenGeometry(
+        frame_x=float(frame.origin.x),
+        frame_y=float(frame.origin.y),
+        width=float(frame.size.width),
+        height=float(frame.size.height),
+        dock_bottom=dock_bottom,
+        wall_left=wall_left,
+        wall_right=wall_right,
+        screen_top=screen_top,
     )
-    NSGraphicsContext.restoreGraphicsState()
-
-    src_bpr = src_rep.bytesPerRow()
-    src_bytes = bytes(src_rep.bitmapData()[: src_bpr * size])
-    inv_s = 1.0 / (size - 1)
-    frames = []
-
-    for f in range(num_frames):
-        phase = (math.tau * f) / num_frames
-        sin_p = math.sin(phase)
-        cos_p = math.cos(phase)
-
-        out_rep = NSBitmapImageRep.alloc().initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel_(
-            None, size, size, 8, 4, True, False, NSCalibratedRGBColorSpace, 0, 0
-        )
-        out_buf = out_rep.bitmapData()
-        out_bpr = out_rep.bytesPerRow()
-
-        for y in range(size):
-            v = y * inv_s  # 0.0(위) ~ 1.0(아래)
-            row_off = y * out_bpr
-            for x in range(size):
-                u = x * inv_s  # 0.0(꼬리·왼쪽) ~ 1.0(머리·오른쪽)
-                dx = 0.0
-                dy = 0.0
-
-                if kind == "sea_dolphin":
-                    # 머리·앞몸통(u >= 0.56)은 고정, 뒤쪽 몸통~꼬리지느러미가 위아래로 부드럽게 웨이브
-                    if u < 0.58:
-                        w = ((0.58 - u) / 0.58) ** 1.75
-                        dy = w * 11.5 * math.sin(phase - u * 4.5)
-                        dx = w * 2.0 * cos_p
-                else:
-                    # 바다거북: 등껍질·머리는 고정, 아래쪽 앞지느러미가 8자 젓기 + 뒷지느러미 살랑임
-                    if v > 0.48 and u > 0.30:
-                        wf = min(1.0, (v - 0.48) / 0.34) * min(1.0, (u - 0.30) / 0.25)
-                        wf = wf * wf
-                        dy = wf * 8.5 * sin_p
-                        dx = wf * 4.2 * cos_p
-                    elif u < 0.34 and v > 0.36:
-                        wr = ((0.34 - u) / 0.34) ** 1.5
-                        dy = wr * 5.0 * math.sin(phase - 1.6)
-
-                sx = x - dx
-                sy = y - dy
-                ix = int(sx)
-                iy = int(sy)
-                oi = row_off + x * 4
-
-                if 0 <= ix < size - 1 and 0 <= iy < size - 1:
-                    fx = sx - ix
-                    fy = sy - iy
-                    w00 = (1.0 - fx) * (1.0 - fy)
-                    w10 = fx * (1.0 - fy)
-                    w01 = (1.0 - fx) * fy
-                    w11 = fx * fy
-
-                    p00 = iy * src_bpr + ix * 4
-                    p10 = p00 + 4
-                    p01 = p00 + src_bpr
-                    p11 = p01 + 4
-
-                    out_buf[oi] = int(
-                        src_bytes[p00] * w00 + src_bytes[p10] * w10 + src_bytes[p01] * w01 + src_bytes[p11] * w11
-                    )
-                    out_buf[oi + 1] = int(
-                        src_bytes[p00 + 1] * w00 + src_bytes[p10 + 1] * w10 + src_bytes[p01 + 1] * w01 + src_bytes[p11 + 1] * w11
-                    )
-                    out_buf[oi + 2] = int(
-                        src_bytes[p00 + 2] * w00 + src_bytes[p10 + 2] * w10 + src_bytes[p01 + 2] * w01 + src_bytes[p11 + 2] * w11
-                    )
-                    out_buf[oi + 3] = int(
-                        src_bytes[p00 + 3] * w00 + src_bytes[p10 + 3] * w10 + src_bytes[p01 + 3] * w01 + src_bytes[p11 + 3] * w11
-                    )
-                else:
-                    out_buf[oi] = 0
-                    out_buf[oi + 1] = 0
-                    out_buf[oi + 2] = 0
-                    out_buf[oi + 3] = 0
-
-        frame_img = NSImage.alloc().initWithSize_(NSMakeSize(size, size))
-        frame_img.addRepresentation_(out_rep)
-        frames.append(frame_img)
-
-    return frames
+    return frame, geometry
 
 
-def load_assets() -> dict:
-    """assets 폴더에서 바다거북·돌고래 PNG를 불러오고 꼬리·지느러미 애니메이션 프레임을 미리 생성합니다."""
-    loaded = {}
-    for key, path in IMAGE_PATHS.items():
-        if os.path.exists(path):
-            img = NSImage.alloc().initWithContentsOfFile_(path)
-            if img is not None:
-                loaded[key] = img
-                loaded[f"{key}_frames"] = build_swim_frames(img, key, num_frames=12, size=128)
-    return loaded
+def create_theme(
+    theme_name: str,
+    geometry: ScreenGeometry,
+    assets_dir: str,
+    settings: AppSettings,
+) -> Any:
+    """테마 이름('ocean' | 'snow')에 맞는 테마 인스턴스를 지연 임포트 후 생성합니다."""
+    if theme_name == "snow":
+        from theme_snow import SnowTheme
+
+        return SnowTheme(geometry, assets_dir, settings)
+    from theme_ocean import OceanTheme
+
+    return OceanTheme(geometry, assets_dir, settings)
 
 
-class Raindrop:
-    """실제 물방울처럼 투명한 내부와 작은 반사광을 가진 빗방울"""
-
-    __slots__ = ("x", "y", "vx", "vy", "scale")
-
-    def __init__(self, x, y):
-        self.x = x
-        self.y = y
-        self.vx = random.uniform(-14.0, 14.0)
-        self.vy = random.uniform(-430.0, -330.0)
-        self.scale = random.uniform(0.75, 1.08)
+def resolve_launch_program_args() -> list[str]:
+    """LaunchAgent에 등록할 실행 명령을 계산합니다 (.app 번들 내부 실행 우선)."""
+    # 번들 구조: <App>.app/Contents/Resources/app/ocean_app.py
+    bundle_launcher = os.path.abspath(
+        os.path.join(BASE_DIR, "..", "..", "MacOS", "OceanOverlay")
+    )
+    if os.path.isfile(bundle_launcher) and os.access(bundle_launcher, os.X_OK):
+        return [bundle_launcher]
+    return [sys.executable, os.path.abspath(__file__)]
 
 
-class SplashDrop:
-    """착수 순간 튀어 오르는 작고 투명한 물보라"""
+def _union_rects(
+    rects: list[tuple[float, float, float, float]],
+    max_w: float,
+    max_h: float,
+) -> tuple[float, float, float, float] | None:
+    """여러 (x, y, w, h) 사각형을 하나의 클램핑된 합집합 사각형으로 합칩니다."""
+    min_x = float("inf")
+    min_y = float("inf")
+    max_x = float("-inf")
+    max_y = float("-inf")
+    found = False
 
-    __slots__ = ("x", "y", "vx", "vy", "radius", "alpha")
+    for x, y, w, h in rects:
+        if w <= 0.0 or h <= 0.0:
+            continue
+        x0 = max(0.0, float(x))
+        y0 = max(0.0, float(y))
+        x1 = min(max_w, float(x + w))
+        y1 = min(max_h, float(y + h))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        if x0 < min_x:
+            min_x = x0
+        if y0 < min_y:
+            min_y = y0
+        if x1 > max_x:
+            max_x = x1
+        if y1 > max_y:
+            max_y = y1
+        found = True
 
-    def __init__(self, x, y, vx, vy, radius=1.9):
-        self.x = x
-        self.y = y
-        self.vx = vx
-        self.vy = vy
-        self.radius = radius
-        self.alpha = random.uniform(0.32, 0.55)
-
-
-class SurfaceRipple:
-    """빗방울 착수 시 수면에 은은하게 퍼지는 타원형 잔물결"""
-
-    __slots__ = ("x", "age", "duration", "max_rx", "alpha")
-
-    def __init__(self, x, max_rx=26.0):
-        self.x = x
-        self.age = 0.0
-        self.duration = random.uniform(0.38, 0.54)
-        self.max_rx = max_rx
-        self.alpha = 0.30
-
-
-class Bubble:
-    """바닷속에서 조용히 올라오는 작고 투명한 기포"""
-
-    __slots__ = ("x", "y", "vy", "radius", "wobble_phase", "alpha")
-
-    def __init__(self, x, y):
-        self.x = x
-        self.y = y
-        self.vy = random.uniform(18.0, 38.0)
-        self.radius = random.uniform(1.5, 3.0)
-        self.wobble_phase = random.uniform(0.0, math.tau)
-        self.alpha = random.uniform(0.22, 0.42)
+    if not found:
+        return None
+    return (min_x, min_y, max_x - min_x, max_y - min_y)
 
 
-class SeaCreature:
-    """꼬리·지느러미 움직임과 자연스러운 곡선 유영을 하는 사실적인 바다거북·돌고래"""
+# ============================================================================
+# 4. 통합 오버레이 호스트 뷰 (적응형 루프 + Dirty-Rect + 포커스 모드)
+# ============================================================================
+class OverlayHostView(NSView):
+    """활성 테마(Ocean/Snow)를 호스팅하고 입력·물리 루프·부분 그리기를 조율하는 뷰입니다."""
 
-    def __init__(self, body, shape, radius, kind):
-        self.body = body
-        self.shape = shape
-        self.radius = radius
-        self.kind = kind  # "sea_turtle" 또는 "sea_dolphin"
-        init_dir = random.choice([1.0, -1.0])
-        self.swim_dir = init_dir            # +1.0 오른쪽, -1.0 왼쪽 (화면 밖에서 자연스럽게 전환)
-        self.facing_right = init_dir > 0
-        self.visual_tilt = 0.0              # 진행 벡터에 맞춘 부드러운 헤엄 기울기 (라디안)
-        self.anim_phase = random.uniform(0.0, math.tau)
-        self.swim_speed = (
-            random.uniform(18.0, 30.0)      # 거북이: 느긋하고 평화로운 유영
-            if kind == "sea_turtle"
-            else random.uniform(36.0, 54.0) # 돌고래: 경쾌하고 유려한 유영
-        )
-        self.stroke_freq = (
-            random.uniform(1.6, 2.2)        # 거북이 앞지느러미 젓기 속도
-            if kind == "sea_turtle"
-            else random.uniform(4.2, 5.4)   # 돌고래 꼬리 차기 속도
-        )
-        self.phase = random.uniform(0.0, math.tau)
-        self.depth_ratio = random.uniform(0.26, 0.72)
-        self.in_water = False
-        self.submersion = 0.0               # 0.0(공중) ~ 1.0(완전 잠김)
-        self.next_breach_time = time.time() + random.uniform(10.0, 22.0)
-        self.next_bubble_time = time.time() + random.uniform(1.6, 4.8)
-
-
-class OceanOverlayView(NSView):
-    """투명 화면 위에 사실적인 청록색 바다, 윤슬, 카우스틱, 빗방울, 거북이·돌고래를 그리는 뷰"""
-
-    def initWithFrame_window_(self, frame, window):
-        self = objc.super(OceanOverlayView, self).initWithFrame_(frame)
+    def initWithFrame_window_geometry_settings_theme_controller_(
+        self, frame, window, geometry, settings, theme, controller
+    ):
+        self = objc.super(OverlayHostView, self).initWithFrame_(frame)
         if self is None:
             return None
 
         self.overlay_window = window
         self.screen_frame = frame
-        self.assets = load_assets()
+        self.geometry = geometry
+        self.settings = settings
+        self.theme = theme
+        self.controller = controller
 
-        self.raindrops = []
-        self.splashes = []
-        self.ripples = []
-        self.bubbles = []
-        self.creatures = []
+        # 실행 상태
+        self.paused = False
+        self.system_paused = False
+        self.has_accessibility = check_accessibility_permission()
+        self._last_ax_check = time.monotonic()
 
-        self.elapsed_time = 0.0
-        self.is_draining = False
-        self.drain_speed = 180.0
-        self.is_idle_drain = False
-        self.last_activity_time = time.time()
+        # 고정 타임스텝 물리 누적기 및 적응형 주기 상태
+        now = time.monotonic()
+        self.last_activity_time = now
+        self.last_tick_time = now
+        self.accumulator = 0.0
+        self._current_cadence = "active"
 
-        # 하단 Dock 및 메뉴바를 제외한 실제 작업 영역 계산 (Dock을 절대 덮지 않음)
-        screen = NSScreen.mainScreen()
-        visible = screen.visibleFrame()
-        self.dock_bottom = max(2.0, visible.origin.y - frame.origin.y)
-        self.wall_left = max(0.0, visible.origin.x - frame.origin.x)
-        self.wall_right = min(
-            frame.size.width,
-            (visible.origin.x + visible.size.width) - frame.origin.x,
-        )
-        self.screen_top = frame.size.height
+        # Dirty-rect 추적
+        self._prev_dirty_rects: list[tuple[float, float, float, float]] = []
+        self._prev_trigger_rect: tuple[float, float, float, float] | None = None
+        self._force_full_redraw = True
+        self._needs_static_draw = True
 
-        # 출렁이는 1D 스프링 파도 시뮬레이션 배열
-        self.ocean_width = self.wall_right - self.wall_left
-        self.num_cols = max(24, int(math.ceil(self.ocean_width / WAVE_BIN_WIDTH)) + 1)
-        self.water_level = 0.0
-        self.target_water_level = 0.0
-        self.wave_y = [0.0] * self.num_cols
-        self.wave_vy = [0.0] * self.num_cols
-
-        # 트리거 버튼 초기 위치 (오른쪽 아래 Dock 위)
-        self.trigger_x = self.wall_right - 44.0
-        self.trigger_y = self.dock_bottom + 44.0
+        # 트리거 버튼 상태
+        self.trigger_x = geometry.wall_right - 44.0
+        self.trigger_y = geometry.dock_bottom + 44.0
         self.trigger_hover = False
         self.dragging_trigger = False
         self.trigger_drag_start = None
         self.trigger_moved = False
 
-        # 물리 엔진(pymunk) 초기화
-        self._init_physics()
-
-        # 마우스 드래그로 바다생물 잡기용 상태
-        self.mouse_body = pymunk.Body(body_type=pymunk.Body.KINEMATIC)
-        self.drag_joint = None
-        self.dragged_creature = None
+        # 드래그 속도 계산 상태
         self.last_drag_pos = None
+        self.last_drag_time = None
         self.drag_velocity = (0.0, 0.0)
-
-        # 마우스 파도 계산용 이전 좌표 및 수면 진입 상태
-        self.prev_global_mouse = None
-        self.mouse_in_water = False
-        self.last_ripple_time = 0.0
 
         # 클릭 투과 상태 캐시
         self._ignoring_mouse = True
         self.overlay_window.setIgnoresMouseEvents_(True)
 
-        # 전역 키보드 권한 여부
-        self.has_accessibility = check_accessibility_permission()
-
-        # 거북이 버튼 우클릭 메뉴 핸들러
-        self.menu_delegate = StatusMenuDelegate.alloc().initWithView_(self)
+        # 툴팁 폰트 속성 캐시
+        self._tip_attrs = {
+            NSFontAttributeName: NSFont.systemFontOfSize_(11.5),
+            NSForegroundColorAttributeName: NSColor.whiteColor(),
+        }
+        self._tip_bg_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+            0.05, 0.16, 0.24, 0.88
+        )
 
         return self
 
-    def _init_physics(self):
-        self.space = pymunk.Space()
-        self.space.gravity = (0.0, GRAVITY)
-        self.space.damping = 0.985
+    def is_effectively_paused(self) -> bool:
+        return bool(self.paused or self.system_paused)
 
-        static_body = self.space.static_body
-        w_left = self.wall_left
-        w_right = self.wall_right
-        floor_y = self.dock_bottom
-        top_y = self.screen_top + 400.0
+    def set_theme(self, new_theme) -> None:
+        self.theme = new_theme
+        self.theme.reset_mouse_tracking()
+        self._prev_dirty_rects = []
+        self._force_full_redraw = True
+        self._needs_static_draw = True
+        self.last_tick_time = time.monotonic()
+        self.accumulator = 0.0
+        self.wake("active")
 
-        # 좌우 벽을 화면 밖 여유 위치(±70px)에 두어, 생물이 화면 밖으로 자연스럽게 나갔다 방향을 바꿔 돌아오게 함
-        walls = [
-            pymunk.Segment(static_body, (w_left - 80.0, floor_y), (w_right + 80.0, floor_y), 4.0),
-            pymunk.Segment(static_body, (w_left - 75.0, floor_y), (w_left - 75.0, top_y), 4.0),
-            pymunk.Segment(static_body, (w_right + 75.0, floor_y), (w_right + 75.0, top_y), 4.0),
-        ]
-        for wall in walls:
-            wall.elasticity = 0.50
-            wall.friction = 0.35
-            self.space.add(wall)
+    def apply_screen_geometry(self, frame, geometry: ScreenGeometry) -> None:
+        self.screen_frame = frame
+        self.geometry = geometry
+        self.setFrame_(NSMakeRect(0.0, 0.0, geometry.width, geometry.height))
+        self._clamp_trigger_position()
+        self.theme.resize(geometry)
+        self._prev_dirty_rects = []
+        self._force_full_redraw = True
+        self._needs_static_draw = True
+        self.setNeedsDisplay_(True)
 
-    def _col_index(self, x):
-        idx = int((x - self.wall_left) / WAVE_BIN_WIDTH)
-        return max(0, min(self.num_cols - 1, idx))
-
-    def _clamp_ocean_y(self, raw_y):
-        """파도 최고점 포함 최대 수위(dock_bottom + 125px)와 바닥(dock_bottom)을 엄수합니다."""
-        return max(self.dock_bottom, min(self.dock_bottom + MAX_WATER_HEIGHT, raw_y))
-
-    def _surface_y_at_col(self, idx):
-        """특정 열 인덱스의 자연스럽고 불규칙한 실시간 파도 수면 y 좌표를 반환합니다."""
-        if self.water_level <= 0.5:
-            return self.dock_bottom
-        t = self.elapsed_time
-        # 다중 주파수 합성으로 인공적이지 않고 부드러운 불규칙 물결 표현
-        ambient = (
-            3.2 * math.sin(idx * 0.21 + t * 1.45)
-            + 1.6 * math.cos(idx * 0.43 - t * 1.05)
-            + 0.8 * math.sin(idx * 0.77 + t * 2.15)
+    def _clamp_trigger_position(self) -> None:
+        g = self.geometry
+        self.trigger_x = max(
+            g.wall_left + TRIGGER_RADIUS,
+            min(g.wall_right - TRIGGER_RADIUS, self.trigger_x),
         )
-        # 수위가 아주 낮을 때는 물결 진폭도 비례해서 부드럽게 축소
-        amp_scale = min(1.0, self.water_level / 18.0)
-        raw_y = self.dock_bottom + self.water_level + (self.wave_y[idx] + ambient) * amp_scale
-        return self._clamp_ocean_y(raw_y)
-
-    def _surface_y_at(self, x):
-        return self._surface_y_at_col(self._col_index(x))
-
-    def _back_wave_y_at_col(self, idx):
-        """뒷쪽 깊이감 레이어의 위상차 물결 y 좌표 (최고점 125px 이하 엄수)."""
-        if self.water_level <= 0.5:
-            return self.dock_bottom
-        t = self.elapsed_time
-        amp_scale = min(1.0, self.water_level / 18.0)
-        swell = (
-            3.6 * math.sin(idx * 0.18 - t * 1.15 + 1.4)
-            + 1.4 * math.cos(idx * 0.39 + t * 0.85)
+        self.trigger_y = max(
+            g.dock_bottom + TRIGGER_RADIUS,
+            min(g.screen_top - TRIGGER_RADIUS - 30.0, self.trigger_y),
         )
-        raw_y = (
-            self.dock_bottom
-            + self.water_level
-            + (2.5 + self.wave_y[idx] * 0.45 + swell) * amp_scale
-        )
-        return self._clamp_ocean_y(raw_y)
 
-    def _splash_wave(self, x, velocity_impulse, splash_count=2, ripple_size=22.0):
-        """수면에 충격을 주어 잔물결과 절제된 물보라를 만듭니다."""
-        idx = self._col_index(x)
-        self.wave_vy[idx] += velocity_impulse
-        if idx > 0:
-            self.wave_vy[idx - 1] += velocity_impulse * 0.48
-        if idx < self.num_cols - 1:
-            self.wave_vy[idx + 1] += velocity_impulse * 0.48
-
-        if self.water_level > 2.0:
-            self.ripples.append(SurfaceRipple(x, max_rx=ripple_size))
-            if len(self.ripples) > 24:
-                self.ripples = self.ripples[-24:]
-
-        sy = self._surface_y_at(x)
-        for _ in range(splash_count):
-            self.splashes.append(
-                SplashDrop(
-                    x + random.uniform(-4.5, 4.5),
-                    sy + 1.5,
-                    vx=random.uniform(-68.0, 68.0),
-                    vy=random.uniform(55.0, 130.0),
-                    radius=random.uniform(1.3, 2.2),
-                )
-            )
-        if len(self.splashes) > 60:
-            self.splashes = self.splashes[-60:]
-
-    def spawn_rain(self, count=1, x=None, y=None):
-        """투명한 빗방울을 화면 상단에서 떨어뜨립니다."""
-        if self.is_draining:
+    def set_user_paused(self, paused: bool) -> None:
+        paused = bool(paused)
+        if self.paused == paused:
             return
-
-        for _ in range(count):
-            rx = (
-                x + random.uniform(-30.0, 30.0)
-                if x is not None
-                else random.uniform(self.wall_left + 16.0, self.wall_right - 16.0)
-            )
-            ry = (
-                y + random.uniform(-10.0, 16.0)
-                if y is not None
-                else self.screen_top - random.uniform(4.0, 22.0)
-            )
-            self.raindrops.append(Raindrop(rx, ry))
-
-        if len(self.raindrops) > 150:
-            self.raindrops = self.raindrops[-150:]
-
-    def spawn_creature(self, x=None, y=None):
-        """사실적인 바다거북 또는 돌고래를 등장시킵니다."""
-        if self.is_draining:
-            return
-
-        if len(self.creatures) >= MAX_CREATURES:
-            oldest = self.creatures.pop(0)
-            if oldest == self.dragged_creature:
-                self._release_drag()
-            self.space.remove(oldest.shape, oldest.body)
-
-        kind = random.choice(["sea_turtle", "sea_dolphin"])
-        # 작업 화면을 가리지 않는 자연스러운 미니어처 크기
-        radius = (
-            random.uniform(18.0, 22.0)
-            if kind == "sea_turtle"
-            else random.uniform(21.0, 26.0)
-        )
-        mass = 1.5 if kind == "sea_turtle" else 1.8
-
-        if x is None:
-            margin = radius + 42.0
-            x = random.uniform(self.wall_left + margin, self.wall_right - margin)
-        if y is None:
-            y = min(
-                self.screen_top - 40.0,
-                self.dock_bottom + self.target_water_level + random.uniform(110.0, 190.0),
-            )
-
-        # 생물이 공처럼 뒤집어지지 않도록 회전 관성을 무한대(inf)로 고정
-        body = pymunk.Body(mass, float("inf"))
-        body.position = (x, y)
-        body.velocity = (random.uniform(-35.0, 35.0), random.uniform(-55.0, -10.0))
-
-        shape = pymunk.Circle(body, radius * 0.62)
-        shape.elasticity = 0.45
-        shape.friction = 0.25
-        # 생물끼리 정면 충돌해 막히지 않고 앞뒤로 자연스럽게 스쳐 지나가도록 같은 그룹 지정
-        shape.filter = pymunk.ShapeFilter(group=1)
-        self.space.add(body, shape)
-
-        self.creatures.append(SeaCreature(body, shape, radius, kind))
-
-    def mark_activity(self):
-        """타자 입력 등 활동이 감지되면 썰물 타이머를 초기화합니다."""
-        self.last_activity_time = time.time()
-        if self.is_draining and self.is_idle_drain:
-            self.is_draining = False
-            self.is_idle_drain = False
-            self.target_water_level = self.water_level
-
-    def trigger_drain_clear(self, idle=False):
-        """우클릭(빠른 썰물) 또는 무입력 10분 경과(느린 썰물) 시 바닷물이 빠집니다."""
-        if self.water_level <= 0.5 and not self.creatures and not self.raindrops:
-            return
-        if self.is_draining:
-            return
-
-        self._release_drag()
-        self.is_draining = True
-        self.is_idle_drain = idle
-        self.drain_speed = 26.0 if idle else 170.0
-        self.target_water_level = 0.0
-        self.raindrops.clear()
-
-    def _finish_drain(self):
-        for c in self.creatures:
-            self.space.remove(c.shape, c.body)
-        self.creatures.clear()
-        self.bubbles.clear()
-        self.splashes.clear()
-        self.ripples.clear()
-        self.water_level = 0.0
-        self.target_water_level = 0.0
-        self.wave_y = [0.0] * self.num_cols
-        self.wave_vy = [0.0] * self.num_cols
-        self.is_draining = False
-        self.is_idle_drain = False
-
-    def _window_point_from_screen(self, screen_point):
-        return (
-            screen_point.x - self.screen_frame.origin.x,
-            screen_point.y - self.screen_frame.origin.y,
-        )
-
-    def _is_point_in_trigger(self, x, y, padding=4.0):
-        return math.hypot(x - self.trigger_x, y - self.trigger_y) <= (TRIGGER_RADIUS + padding)
-
-    def _find_creature_at(self, x, y, radius=6.0):
-        info = self.space.point_query_nearest((x, y), radius, pymunk.ShapeFilter())
-        if info is None or info.shape is None:
-            return None
-        for c in self.creatures:
-            if c.shape == info.shape:
-                return c
-        return None
-
-    def _update_waves(self, dt):
-        """1D 스프링-질량 파도 물리 연산으로 부드럽고 자연스러운 물결을 만듭니다."""
-        if self.is_draining:
-            self.water_level = max(0.0, self.water_level - self.drain_speed * dt)
-            if self.water_level <= 0.5:
-                self._finish_drain()
-                return
+        self.paused = paused
+        if paused:
+            if self.theme.is_dragging():
+                self.theme.end_drag()
+            self.accumulator = 0.0
         else:
-            self.water_level += (self.target_water_level - self.water_level) * min(1.0, dt * 4.5)
+            self.last_tick_time = time.monotonic()
+            self.accumulator = 0.0
+            self.theme.reset_mouse_tracking()
+        self._needs_static_draw = True
+        self._update_cadence("static" if self.is_effectively_paused() else "active")
+        self.setNeedsDisplayInRect_(NSMakeRect(*self._current_trigger_rect()))
 
-        if self.water_level <= 0.5:
+    def set_system_paused(self, paused: bool) -> None:
+        paused = bool(paused)
+        if self.system_paused == paused:
             return
+        self.system_paused = paused
+        if paused:
+            if self.theme.is_dragging():
+                self.theme.end_drag()
+            self.theme.reset_mouse_tracking()
+            self.accumulator = 0.0
+            self._update_cadence("static")
+        else:
+            self.last_tick_time = time.monotonic()
+            self.accumulator = 0.0
+            self.theme.reset_mouse_tracking()
+            if not self.paused:
+                activity = self.theme.activity_level()
+                self._update_cadence(activity)
+                if activity != "static":
+                    self._needs_static_draw = True
 
-        tension = 105.0
-        damping = 4.6
-        spread = 0.22
+    def on_settings_changed(self, force_redraw: bool = True) -> None:
+        if self.settings.focus_mode and self.theme.is_dragging():
+            self.theme.end_drag()
+        self.theme.apply_settings(self.settings)
+        if force_redraw:
+            self._force_full_redraw = True
+            self._needs_static_draw = True
+            self.setNeedsDisplay_(True)
+        else:
+            self._needs_static_draw = True
 
-        for i in range(self.num_cols):
-            acc = -tension * self.wave_y[i] - damping * self.wave_vy[i]
-            self.wave_vy[i] += acc * dt
-            self.wave_y[i] += self.wave_vy[i] * dt
+    def wake(self, cadence: str = "active") -> None:
+        """정적/저속 상태에서 입력·메뉴 이벤트 발생 시 즉시 깨웁니다."""
+        if self._current_cadence == "static":
+            self.last_tick_time = time.monotonic()
+            self.accumulator = 0.0
+        self._needs_static_draw = True
+        if not self.is_effectively_paused():
+            self._update_cadence(cadence)
 
-        for _ in range(2):
-            left_deltas = [0.0] * self.num_cols
-            right_deltas = [0.0] * self.num_cols
-            for i in range(self.num_cols):
-                if i > 0:
-                    left_deltas[i] = spread * (self.wave_y[i] - self.wave_y[i - 1])
-                    self.wave_vy[i - 1] += left_deltas[i] * 11.0
-                if i < self.num_cols - 1:
-                    right_deltas[i] = spread * (self.wave_y[i] - self.wave_y[i + 1])
-                    self.wave_vy[i + 1] += right_deltas[i] * 11.0
-            for i in range(self.num_cols):
-                if i > 0:
-                    self.wave_y[i - 1] += left_deltas[i]
-                if i < self.num_cols - 1:
-                    self.wave_y[i + 1] += right_deltas[i]
+    def mark_activity(self) -> None:
+        self.last_activity_time = time.monotonic()
+        self.theme.cancel_idle_clear()
+        self.wake("active")
 
-        # 파도 진폭을 절제해 125px 상한과 작업 가독성을 함께 보호
-        for i in range(self.num_cols):
-            self.wave_y[i] = max(-14.0, min(14.0, self.wave_y[i]))
+    def _update_cadence(self, target: str) -> None:
+        if target not in CADENCE_INTERVALS:
+            target = "active"
+        if target != self._current_cadence:
+            self._current_cadence = target
+            if self.controller is not None:
+                self.controller.set_timer_cadence(target)
 
-    def _update_rain_and_effects(self, dt):
-        """빗방울 낙하, 착수(수위 상승+잔물결+물보라), 기포 업데이트"""
-        alive_rain = []
-        for r in self.raindrops:
-            r.x += r.vx * dt
-            r.vy -= 520.0 * dt
-            r.y += r.vy * dt
+    def _window_point_from_screen(self, screen_point) -> tuple[float, float]:
+        return (
+            float(screen_point.x - self.geometry.frame_x),
+            float(screen_point.y - self.geometry.frame_y),
+        )
 
-            sy = self._surface_y_at(r.x)
-            if r.y <= sy + 2.0:
-                if not self.is_draining:
-                    self.target_water_level = min(
-                        MAX_MEAN_LEVEL,
-                        self.target_water_level + RAIN_RISE_PER_DROP,
-                    )
-                    self._splash_wave(r.x, -56.0, splash_count=2, ripple_size=20.0)
-                continue
+    def _is_point_in_trigger(self, x: float, y: float, padding: float = 4.0) -> bool:
+        return math.hypot(x - self.trigger_x, y - self.trigger_y) <= (
+            TRIGGER_RADIUS + padding
+        )
 
-            if r.y > self.dock_bottom - 20.0:
-                alive_rain.append(r)
-        self.raindrops = alive_rain
+    def _tooltip_box_rect(self) -> tuple[float, float, float, float]:
+        tip = self.theme.get_tooltip(
+            self.has_accessibility, self.paused, self.settings.focus_mode
+        )
+        ns_tip = NSString.stringWithString_(tip)
+        tsize = ns_tip.sizeWithAttributes_(self._tip_attrs)
+        pad_x, pad_y = 10.0, 5.0
+        box_w = float(tsize.width) + pad_x * 2.0
+        box_h = float(tsize.height) + pad_y * 2.0
+        r = TRIGGER_RADIUS + (1.5 if self.trigger_hover else 0.0)
+        box_x = min(
+            self.geometry.wall_right - box_w - 10.0,
+            max(self.geometry.wall_left + 10.0, self.trigger_x - box_w * 0.5),
+        )
+        box_y = self.trigger_y + r + 10.0
+        return (box_x - 2.0, box_y - 2.0, box_w + 4.0, box_h + 4.0)
 
-        alive_splashes = []
-        for s in self.splashes:
-            s.x += s.vx * dt
-            s.vy -= 460.0 * dt
-            s.y += s.vy * dt
-            s.alpha -= 1.6 * dt
-            if s.alpha > 0.04 and s.y > self.dock_bottom:
-                alive_splashes.append(s)
-        self.splashes = alive_splashes
+    def _current_trigger_rect(self) -> tuple[float, float, float, float]:
+        pad = TRIGGER_RADIUS + 6.0
+        btn_rect = (
+            self.trigger_x - pad,
+            self.trigger_y - pad,
+            pad * 2.0,
+            pad * 2.0,
+        )
+        if self.trigger_hover:
+            tip_rect = self._tooltip_box_rect()
+            merged = _union_rects(
+                [btn_rect, tip_rect], self.geometry.width, self.geometry.height
+            )
+            if merged is not None:
+                return merged
+        return btn_rect
 
-        alive_ripples = []
-        for rp in self.ripples:
-            rp.age += dt
-            if rp.age < rp.duration:
-                alive_ripples.append(rp)
-        self.ripples = alive_ripples
+    def _update_click_through(self, mx: float, my: float) -> bool:
+        """
+        마우스 클릭 투과 상태를 갱신합니다.
+        Focus Mode가 켜져 있으면 테마 오브젝트 hit_test를 건너뛰어 항상 클릭이 통과됩니다.
+        반환값: 트리거 hover 상태가 바뀌었는지 여부.
+        """
+        old_hover = self.trigger_hover
+        self.trigger_hover = self._is_point_in_trigger(mx, my)
+        hover_changed = self.trigger_hover != old_hover
 
-        alive_bubbles = []
-        for b in self.bubbles:
-            b.y += b.vy * dt
-            b.x += math.sin(self.elapsed_time * 4.2 + b.wobble_phase) * 11.0 * dt
-            if b.y < self._surface_y_at(b.x) - 3.0:
-                alive_bubbles.append(b)
-        self.bubbles = alive_bubbles
-
-    def _update_creatures(self, dt):
-        """꼬리·지느러미 애니메이션, 추진-활강, 돌고래 수면 점프, 화면 끝 자연 전환을 처리합니다."""
-        now = time.time()
-        t = self.elapsed_time
-
-        for c in self.creatures:
-            body = c.body
-            cx, cy = body.position
-            sy = self._surface_y_at(cx)
-
-            # 잠긴 정도(0.0 ~ 1.0)
-            if self.water_level > 2.0:
-                raw_sub = (sy - (cy - c.radius * 0.55)) / (c.radius * 1.1)
-                c.submersion = max(0.0, min(1.0, raw_sub))
-            else:
-                c.submersion = 0.0
-
-            # 애니메이션 위상 진행 (속도가 빠를수록 꼬리·지느러미가 조금 더 활발하게 움직임)
-            speed_mag = math.hypot(body.velocity.x, body.velocity.y)
-            anim_boost = 0.75 + min(0.85, speed_mag / 95.0)
-            c.anim_phase = (c.anim_phase + dt * c.stroke_freq * anim_boost) % math.tau
-
-            if c == self.dragged_creature:
-                continue
-
-            is_submerged = c.submersion > 0.18
-            near_floor = cy <= self.dock_bottom + c.radius * 1.35
-
-            # 공중에서 수면으로 퐁당! 입수 시 잔물결과 물보라
-            if is_submerged and not c.in_water and body.velocity.y < -70.0:
-                self._splash_wave(cx, -120.0, splash_count=3, ripple_size=30.0)
-            # 돌고래가 수면 위로 살짝 뛰어오를 때도 작은 물보라
-            if not is_submerged and c.in_water and body.velocity.y > 75.0:
-                self._splash_wave(cx, 75.0, splash_count=2, ripple_size=24.0)
-            c.in_water = is_submerged
-
-            # 1) 종이 뒤집기 제거: 화면 양끝 밖으로 완전히 빠져나간 뒤 방향을 바꿔 여유롭게 재진입
-            off_margin = c.radius * 2.1
-            if cx < self.wall_left - off_margin and c.swim_dir < 0:
-                c.swim_dir = 1.0
-                c.facing_right = True
-                c.depth_ratio = random.uniform(0.26, 0.72)
-                body.velocity = (abs(body.velocity.x) * 0.5, 0.0)
-            elif cx > self.wall_right + off_margin and c.swim_dir > 0:
-                c.swim_dir = -1.0
-                c.facing_right = False
-                c.depth_ratio = random.uniform(0.26, 0.72)
-                body.velocity = (-abs(body.velocity.x) * 0.5, 0.0)
-
-            # 2) 생물별 리듬감 있는 추진력
-            if c.kind == "sea_turtle":
-                # 거북이: 앞지느러미를 한 번 젓고(1.45) 느긋하게 활강(0.32)
-                stroke_power = 0.32 + 1.13 * (0.5 + 0.5 * math.sin(c.anim_phase)) ** 2
-                arc_amp = 7.0
-            else:
-                # 돌고래: 꼬리 차기와 연동된 탄력 있는 추진 + 완만한 곡선 유영
-                stroke_power = 0.60 + 0.75 * (0.5 + 0.5 * math.sin(c.anim_phase))
-                arc_amp = 15.0
-
-            if is_submerged:
-                base_target = self.dock_bottom + max(
-                    c.radius * 0.65,
-                    min(self.water_level - c.radius * 0.70, self.water_level * c.depth_ratio),
-                )
-                usable_amp = min(arc_amp, max(2.5, self.water_level * 0.22))
-                swim_arc = math.sin(t * 1.15 + c.phase) * usable_amp
-                target_y = base_target + swim_arc
-
-                buoyancy_force = (-GRAVITY + (target_y - cy) * 9.5) * body.mass
-                body.apply_force_at_local_point((0.0, buoyancy_force), (0.0, 0.0))
-
-                body.velocity = (body.velocity.x * 0.965, body.velocity.y * 0.935)
-
-                # 돌고래 가끔씩 우아한 낮은 수면 점프 (수위 34px 이상, 화면 중앙 부근일 때만)
-                if (
-                    c.kind == "sea_dolphin"
-                    and now >= c.next_breach_time
-                    and self.water_level >= 34.0
-                    and (self.wall_left + 140.0 < cx < self.wall_right - 140.0)
-                ):
-                    c.next_breach_time = now + random.uniform(12.0, 24.0)
-                    body.apply_impulse_at_local_point(
-                        (c.swim_dir * 65.0 * body.mass, 215.0 * body.mass), (0.0, 0.0)
-                    )
-
-                if now >= c.next_bubble_time:
-                    c.next_bubble_time = now + random.uniform(2.6, 6.2)
-                    self.bubbles.append(Bubble(cx + random.uniform(-6, 6), cy + c.radius * 0.3))
-
-            if is_submerged or near_floor:
-                speed_scale = 2.0 if is_submerged else 1.35
-                if not is_submerged:
-                    body.velocity = (body.velocity.x * 0.95, body.velocity.y)
-                horiz_force = c.swim_dir * c.swim_speed * stroke_power * body.mass * speed_scale
-                body.apply_force_at_local_point((horiz_force, 0.0), (0.0, 0.0))
-
-            # 3) 실제 진행 벡터(vx, vy)를 따라 머리가 자연스럽게 위아래를 향하도록 보간
-            vx, vy = body.velocity
-            max_tilt = 0.22 if c.kind == "sea_turtle" else 0.42
-            raw_tilt = math.atan2(vy, max(32.0, abs(vx) * 1.25))
-            nod = math.cos(c.anim_phase) * (0.04 if c.kind == "sea_turtle" else 0.03)
-            target_tilt = max(-max_tilt, min(max_tilt, raw_tilt + nod))
-            c.visual_tilt += (target_tilt - c.visual_tilt) * min(1.0, dt * 7.5)
-
-    def _apply_mouse_wave(self, mx, my):
-        """마우스 커서가 수면을 스치면 끊기지 않고 한 줄기로 이어지는 부드러운 물결을 만듭니다."""
-        if self.prev_global_mouse is None:
-            self.prev_global_mouse = (mx, my)
-            return
-
-        prev_x, prev_y = self.prev_global_mouse
-        dx = mx - prev_x
-        dy = my - prev_y
-        self.prev_global_mouse = (mx, my)
-
-        if self.drag_joint is not None or self.dragging_trigger or self.water_level <= 4.0:
-            return
-
-        speed = math.hypot(dx, dy) * FPS
-        if speed < WIND_MIN_SPEED:
-            return
-
-        sy = self._surface_y_at(mx)
-        in_surface_band = self.dock_bottom - 8.0 <= my <= sy + 36.0
-        if not in_surface_band:
-            self.mouse_in_water = False
-            return
-
-        now = time.time()
-        entered_now = not self.mouse_in_water
-        self.mouse_in_water = True
-
-        # 1) 이전 위치부터 현재 위치까지 지나간 모든 물결 칸에 연속으로 부드러운 힘 전달
-        c0 = self._col_index(prev_x)
-        c1 = self._col_index(mx)
-        lo, hi = (c0, c1) if c0 <= c1 else (c1, c0)
-
-        base_impulse = max(-140.0, min(140.0, dy * 2.2 - abs(dx) * 1.35))
-        for col in range(max(0, lo - 2), min(self.num_cols, hi + 3)):
-            if lo <= col <= hi:
-                weight = 1.0
-            else:
-                dist = (lo - col) if col < lo else (col - hi)
-                weight = 0.55 if dist == 1 else 0.25
-            self.wave_vy[col] += base_impulse * weight
-
-        # 2) 수면에 처음 닿는 순간(또는 0.22초 이상 간격): 원형 파문 + 물보라
-        if entered_now or (now - self.last_ripple_time >= 0.22 and speed >= 260.0):
-            self.last_ripple_time = now
-            self.ripples.append(SurfaceRipple(mx, max_rx=32.0))
-            if len(self.ripples) > 24:
-                self.ripples = self.ripples[-24:]
-
-        # 3) 스치는 동안 마우스 방향을 따라 자연스럽게 튀어 오르는 물보라 방울 유지
-        drop_count = 3 if entered_now else (2 if speed >= 340.0 else 1)
-        for _ in range(drop_count):
-            self.splashes.append(
-                SplashDrop(
-                    mx + random.uniform(-6.0, 6.0),
-                    sy + 1.5,
-                    vx=max(-160.0, min(160.0, dx * 4.5 + random.uniform(-45.0, 45.0))),
-                    vy=random.uniform(55.0, 145.0),
-                    radius=random.uniform(1.4, 2.4),
+        if self.settings.focus_mode:
+            should_capture = self.dragging_trigger or self.trigger_hover
+        else:
+            should_capture = (
+                self.dragging_trigger
+                or self.trigger_hover
+                or self.theme.is_dragging()
+                or (
+                    not self.is_effectively_paused()
+                    and self.theme.hit_test(mx, my, radius=6.0)
                 )
             )
-        if len(self.splashes) > 70:
-            self.splashes = self.splashes[-70:]
-
-    def _update_click_through(self, mx, my):
-        """마우스가 생물이나 버튼 위에 있을 때만 클릭을 받고, 빈 공간·바닷물·Dock은 통과시킵니다."""
-        self.trigger_hover = self._is_point_in_trigger(mx, my)
-
-        should_capture = (
-            self.dragging_trigger
-            or self.drag_joint is not None
-            or self.trigger_hover
-            or (self._find_creature_at(mx, my, radius=6.0) is not None)
-        )
 
         ignore = not should_capture
         if ignore != self._ignoring_mouse:
             self._ignoring_mouse = ignore
             self.overlay_window.setIgnoresMouseEvents_(ignore)
 
-    def tick_(self, timer):
-        dt = 1.0 / FPS
-        self.elapsed_time += dt
+        return hover_changed
 
-        if not self.has_accessibility and int(time.time() * 2) % 6 == 0:
-            self.has_accessibility = check_accessibility_permission()
+    def _invalidate_display(self, curr_dirty, trigger_changed: bool) -> bool:
+        """
+        이전 dirty-rect + 현재 dirty-rect + 트리거 rect를 합쳐 부분 재그리기를 요청합니다.
+        반환값: 실제로 redraw를 예약했는지 여부.
+        """
+        curr_trigger_rect = self._current_trigger_rect()
+        full_w = self.geometry.width
+        full_h = self.geometry.height
+        full_area = max(1.0, full_w * full_h)
 
+        if self._force_full_redraw:
+            self._force_full_redraw = False
+            self._needs_static_draw = False
+            self._prev_dirty_rects = list(curr_dirty) if curr_dirty is not None else []
+            self._prev_trigger_rect = curr_trigger_rect
+            self.setNeedsDisplay_(True)
+            return True
+
+        if curr_dirty is None:
+            self._needs_static_draw = False
+            self._prev_dirty_rects = []
+            self._prev_trigger_rect = curr_trigger_rect
+            self.setNeedsDisplay_(True)
+            return True
+
+        rects: list[tuple[float, float, float, float]] = []
+        if self._prev_dirty_rects:
+            rects.extend(self._prev_dirty_rects)
+        if curr_dirty:
+            rects.extend(curr_dirty)
+        if trigger_changed or self._needs_static_draw or self.dragging_trigger:
+            if self._prev_trigger_rect is not None:
+                rects.append(self._prev_trigger_rect)
+            rects.append(curr_trigger_rect)
+
+        self._prev_dirty_rects = list(curr_dirty)
+        self._prev_trigger_rect = curr_trigger_rect
+        self._needs_static_draw = False
+
+        if not rects:
+            return False
+
+        union_r = _union_rects(rects, full_w, full_h)
+        if union_r is None:
+            return False
+
+        ux, uy, uw, uh = union_r
+        if (uw * uh) >= full_area * 0.65:
+            self.setNeedsDisplay_(True)
+        else:
+            self.setNeedsDisplayInRect_(NSMakeRect(ux, uy, uw, uh))
+        return True
+
+    def step_simulation(self, now: float | None = None, mouse_pos: tuple[float, float] | None = None) -> bool:
+        """
+        한 틱의 입력·물리·타이머 주기·부분 재그리기를 실행합니다.
+        반환값: 이번 틱에서 화면 재그리기가 예약되었는지 여부.
+        """
+        if now is None:
+            now = time.monotonic()
+        raw_dt = max(0.0, now - self.last_tick_time)
+        self.last_tick_time = now
+
+        # 손쉬운 사용 권한 주기적 확인 (False -> True 전환 시 모니터 자동 재등록)
+        if not self.has_accessibility and (now - self._last_ax_check >= 2.0):
+            self._last_ax_check = now
+            if check_accessibility_permission():
+                self.has_accessibility = True
+                self._needs_static_draw = True
+                if self.controller is not None:
+                    self.controller.on_accessibility_granted()
+
+        if mouse_pos is None:
+            mouse_screen = NSEvent.mouseLocation()
+            mx, my = self._window_point_from_screen(mouse_screen)
+        else:
+            mx, my = mouse_pos
+
+        hover_changed = self._update_click_through(mx, my)
+        if hover_changed:
+            self._needs_static_draw = True
+
+        # 사용자 일시정지 또는 잠자기/잠금 상태: 물리 중단 + 정적 주기 유지
+        if self.is_effectively_paused():
+            self.accumulator = 0.0
+            self._update_cadence("static")
+            if self._force_full_redraw or self._needs_static_draw:
+                return self._invalidate_display([], hover_changed)
+            return False
+
+        # 무입력 자동 비우기(Idle Drain) 확인
+        idle_limit = self.settings.idle_drain_seconds
         if (
-            not self.is_draining
-            and (self.water_level > 0.5 or self.creatures)
-            and (time.time() - self.last_activity_time >= IDLE_DRAIN_SECONDS)
+            idle_limit > 0
+            and self.theme.has_content()
+            and (now - self.last_activity_time >= idle_limit)
         ):
-            self.trigger_drain_clear(idle=True)
+            self.theme.trigger_clear(idle=True)
+            self.wake("active")
 
-        mouse_screen = NSEvent.mouseLocation()
-        mx, my = self._window_point_from_screen(mouse_screen)
+        # 마우스 이동 전달 (드래그 중이 아닐 때)
+        if not self.dragging_trigger and not self.theme.is_dragging():
+            move_dt = min(raw_dt, MAX_ACCUMULATOR) if raw_dt > 0.0 else FIXED_DT
+            self.theme.on_mouse_move(mx, my, move_dt)
 
-        self._update_waves(dt)
-        self._update_rain_and_effects(dt)
-        self._apply_mouse_wave(mx, my)
-        self._update_creatures(dt)
+        # 고정 타임스텝(1/60s) 물리 누적 실행 (스파이크 방지를 위해 0.08s 상한)
+        activity = self.theme.activity_level()
+        if activity != "static" or self.theme.is_dragging():
+            clamped_dt = min(raw_dt, MAX_ACCUMULATOR)
+            self.accumulator = min(MAX_ACCUMULATOR, self.accumulator + clamped_dt)
+            substeps = 0
+            while self.accumulator >= FIXED_DT and substeps < MAX_SUBSTEPS:
+                self.theme.step(FIXED_DT)
+                self.accumulator -= FIXED_DT
+                substeps += 1
+            activity = self.theme.activity_level()
+        else:
+            self.accumulator = 0.0
 
-        if self.drag_joint is not None and self.last_drag_pos is not None:
-            self.mouse_body.velocity = (
-                self.drag_velocity[0] * 0.6,
-                self.drag_velocity[1] * 0.6,
-            )
+        # 적응형 타이머 주기 전환
+        if self.theme.is_dragging() or self.dragging_trigger or activity == "active":
+            target_cadence = "active"
+        elif activity == "calm":
+            target_cadence = "calm"
+        else:
+            target_cadence = "static"
+        self._update_cadence(target_cadence)
 
-        self.space.step(dt)
-        self._update_click_through(mx, my)
-        self.setNeedsDisplay_(True)
+        # 정적(static) 상태: 잔상 정리나 트리거 변화가 없으면 ZERO redraw!
+        if target_cadence == "static":
+            if (
+                self._force_full_redraw
+                or self._needs_static_draw
+                or hover_changed
+                or self._prev_dirty_rects
+            ):
+                curr_dirty = self.theme.dirty_rects()
+                did_draw = self._invalidate_display(curr_dirty, hover_changed)
+                # 정적 상태 확정 후 이전 dirty 기록을 비워 다음 틱부터 0 redraw 보장
+                if not curr_dirty:
+                    self._prev_dirty_rects = []
+                return did_draw
+            return False
+
+        curr_dirty = self.theme.dirty_rects()
+        return self._invalidate_display(curr_dirty, hover_changed)
+
+    def tick_(self, timer):
+        self.step_simulation()
 
     # ------------------------------------------------------------------------
     # 마우스 이벤트 처리
@@ -944,12 +692,12 @@ class OceanOverlayView(NSView):
 
     def mouseDown_(self, event):
         pt = self.convertPoint_fromView_(event.locationInWindow(), None)
-        mx, my = pt.x, pt.y
+        mx, my = float(pt.x), float(pt.y)
 
         if self._is_point_in_trigger(mx, my):
             self.mark_activity()
             if event.clickCount() == 2:
-                self.spawn_creature()
+                self.theme.on_trigger_double_click(self.trigger_x, self.trigger_y)
                 self.dragging_trigger = False
                 return
             self.dragging_trigger = True
@@ -957,608 +705,321 @@ class OceanOverlayView(NSView):
             self.trigger_moved = False
             return
 
-        c = self._find_creature_at(mx, my, radius=8.0)
-        if c is not None:
+        if self.settings.focus_mode or self.is_effectively_paused():
+            return
+
+        if self.theme.begin_drag(mx, my):
             self.mark_activity()
-            self.mouse_body.position = (mx, my)
-            self.mouse_body.velocity = (0.0, 0.0)
-            self.drag_joint = pymunk.PivotJoint(
-                self.mouse_body, c.body, (0, 0), c.body.world_to_local((mx, my))
-            )
-            self.drag_joint.max_force = 35000.0
-            self.drag_joint.error_bias = (1.0 - 0.15) ** 60
-            self.space.add(self.drag_joint)
-            self.dragged_creature = c
             self.last_drag_pos = (mx, my)
+            self.last_drag_time = time.monotonic()
             self.drag_velocity = (0.0, 0.0)
 
     def mouseDragged_(self, event):
         pt = self.convertPoint_fromView_(event.locationInWindow(), None)
-        mx, my = pt.x, pt.y
+        mx, my = float(pt.x), float(pt.y)
 
         if self.dragging_trigger:
             if self.trigger_drag_start is not None:
-                if math.hypot(mx - self.trigger_drag_start[0], my - self.trigger_drag_start[1]) > 6.0:
+                if (
+                    math.hypot(
+                        mx - self.trigger_drag_start[0],
+                        my - self.trigger_drag_start[1],
+                    )
+                    > 6.0
+                ):
                     self.trigger_moved = True
-            self.trigger_x = max(
-                self.wall_left + TRIGGER_RADIUS,
-                min(self.wall_right - TRIGGER_RADIUS, mx),
-            )
-            self.trigger_y = max(
-                self.dock_bottom + TRIGGER_RADIUS,
-                min(self.screen_top - TRIGGER_RADIUS - 30, my),
-            )
+            self.trigger_x = mx
+            self.trigger_y = my
+            self._clamp_trigger_position()
+            self._needs_static_draw = True
+            self.wake("active")
             return
 
-        if self.drag_joint is not None:
+        if self.theme.is_dragging():
+            now = time.monotonic()
             if self.last_drag_pos is not None:
-                vx = max(-1600.0, min(1600.0, (mx - self.last_drag_pos[0]) * FPS))
-                vy = max(-1600.0, min(1600.0, (my - self.last_drag_pos[1]) * FPS))
+                dt = max(1.0 / 120.0, (now - self.last_drag_time) if self.last_drag_time else FIXED_DT)
+                vx = max(-1600.0, min(1600.0, (mx - self.last_drag_pos[0]) / dt))
+                vy = max(-1600.0, min(1600.0, (my - self.last_drag_pos[1]) / dt))
                 self.drag_velocity = (vx, vy)
-            self.mouse_body.position = (mx, my)
+            self.theme.update_drag(mx, my, self.drag_velocity[0], self.drag_velocity[1])
             self.last_drag_pos = (mx, my)
+            self.last_drag_time = now
+            self.wake("active")
 
     def mouseUp_(self, event):
         if self.dragging_trigger:
             if not self.trigger_moved:
-                self.spawn_rain(count=6)
+                self.mark_activity()
+                self.theme.on_trigger_click()
             self.dragging_trigger = False
             self.trigger_drag_start = None
+            self._needs_static_draw = True
             return
 
-        self._release_drag()
-
-    def _build_popup_menu(self):
-        """거북이 버튼 우클릭 시 뜨는 팝업 메뉴를 만듭니다."""
-        menu = NSMenu.alloc().init()
-
-        item_rain = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "🌧️ 빗방울 뿌리기", "spawnRain:", ""
-        )
-        item_rain.setTarget_(self.menu_delegate)
-        menu.addItem_(item_rain)
-
-        item_creature = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "🐢 거북이 · 돌고래 퐁당", "spawnCreature:", ""
-        )
-        item_creature.setTarget_(self.menu_delegate)
-        menu.addItem_(item_creature)
-
-        item_drain = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "🌊 썰물로 비우기", "drainOcean:", ""
-        )
-        item_drain.setTarget_(self.menu_delegate)
-        menu.addItem_(item_drain)
-
-        menu.addItem_(NSMenuItem.separatorItem())
-
-        if not self.has_accessibility:
-            item_perm = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                "⚙️ 타자 감지 권한 설정 열기", "openAccessibility:", ""
-            )
-            item_perm.setTarget_(self.menu_delegate)
-            menu.addItem_(item_perm)
-            menu.addItem_(NSMenuItem.separatorItem())
-
-        item_quit = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "❌ 바다 오버레이 종료", "quitApp:", ""
-        )
-        item_quit.setTarget_(self.menu_delegate)
-        menu.addItem_(item_quit)
-
-        return menu
+        if self.theme.is_dragging():
+            self.theme.end_drag()
+            self.last_drag_pos = None
+            self.last_drag_time = None
 
     def rightMouseDown_(self, event):
         pt = self.convertPoint_fromView_(event.locationInWindow(), None)
-        if self._is_point_in_trigger(pt.x, pt.y):
-            menu = self._build_popup_menu()
-            NSMenu.popUpContextMenu_withEvent_forView_(menu, event, self)
-            return
-        if self._find_creature_at(pt.x, pt.y) is not None:
-            self.trigger_drain_clear()
+        mx, my = float(pt.x), float(pt.y)
 
-    def _release_drag(self):
-        if self.drag_joint is not None:
-            if self.dragged_creature is not None:
-                self.dragged_creature.body.velocity = (
-                    self.drag_velocity[0] * 0.78,
-                    self.drag_velocity[1] * 0.78,
-                )
-            self.space.remove(self.drag_joint)
-            self.drag_joint = None
-            self.dragged_creature = None
-            self.last_drag_pos = None
+        if self._is_point_in_trigger(mx, my):
+            if self.controller is not None:
+                menu = self.controller.build_menu()
+                NSMenu.popUpContextMenu_withEvent_forView_(menu, event, self)
+            return
+
+        if not self.settings.focus_mode and self.theme.hit_test(mx, my):
+            self.theme.trigger_clear(idle=False)
+            self.wake("active")
 
     # ------------------------------------------------------------------------
-    # 화면 그리기: 뒷파도 -> 기포 & 거북이/돌고래 -> 앞 투명 청록 바다 & 카우스틱 & 윤슬 -> 빗방울 -> 버튼
+    # 화면 그리기 (Dirty-Rect 클리어 + 테마 위임 + 트리거 버튼)
     # ------------------------------------------------------------------------
     def drawRect_(self, rect):
         NSColor.clearColor().set()
         NSBezierPath.fillRect_(rect)
 
-        # 1) 뒷쪽 깊이감 물결 레이어 (매우 투명)
-        self._draw_back_ocean()
+        self.theme.draw(rect, self.settings.opacity)
 
-        # 2) 수중 기포 & 잠긴 바다생물
-        self._draw_bubbles()
-        for c in self.creatures:
-            if c.submersion >= 0.4:
-                self._draw_creature(c)
-
-        # 3) 앞쪽 맑은 청록 바다 + 수중 카우스틱 + 물결 각도 윤슬 + 수면 잔물결
-        self._draw_front_ocean_and_lighting()
-
-        # 4) 수면 위로 뛰어오른(또는 드래그 중인) 바다생물
-        for c in self.creatures:
-            if c.submersion < 0.4:
-                self._draw_creature(c)
-
-        # 5) 투명 빗방울 & 작은 물보라
-        self._draw_raindrops()
-        self._draw_splashes()
-
-        # 6) 오른쪽 아래 거북이 버튼
-        self._draw_trigger_button()
-
-    def _build_smooth_wave_path(self, pts, close_to_bottom=True):
-        """부드러운 2차 베지어 곡선으로 물결 경로를 생성합니다."""
-        path = NSBezierPath.bezierPath()
-        if close_to_bottom:
-            path.moveToPoint_(NSMakePoint(self.wall_left, self.dock_bottom))
-            path.lineToPoint_(NSMakePoint(pts[0][0], pts[0][1]))
-        else:
-            path.moveToPoint_(NSMakePoint(pts[0][0], pts[0][1]))
-
-        for i in range(1, len(pts) - 1):
-            mx = (pts[i][0] + pts[i + 1][0]) * 0.5
-            my = (pts[i][1] + pts[i + 1][1]) * 0.5
-            path.curveToPoint_controlPoint1_controlPoint2_(
-                NSMakePoint(mx, my),
-                NSMakePoint(pts[i][0], pts[i][1]),
-                NSMakePoint(pts[i][0], pts[i][1]),
-            )
-
-        path.lineToPoint_(NSMakePoint(pts[-1][0], pts[-1][1]))
-        if close_to_bottom:
-            path.lineToPoint_(NSMakePoint(self.wall_right, self.dock_bottom))
-            path.closePath()
-        return path
-
-    def _draw_back_ocean(self):
-        if self.water_level <= 0.5:
-            return
-        pts = [
-            (min(self.wall_right, self.wall_left + i * WAVE_BIN_WIDTH), self._back_wave_y_at_col(i))
-            for i in range(self.num_cols)
-        ]
-        path = self._build_smooth_wave_path(pts, close_to_bottom=True)
-        # 최종 중첩 투명도(수면 85~90%, 깊은 곳 70~80% 투명)를 맞추기 위한 은은한 뒷레이어
-        top_c = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.08, 0.45, 0.54, 0.05)
-        bot_c = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.03, 0.24, 0.34, 0.09)
-        grad = NSGradient.alloc().initWithStartingColor_endingColor_(bot_c, top_c)
-        grad.drawInBezierPath_angle_(path, 90.0)
-
-    def _draw_front_ocean_and_lighting(self):
-        if self.water_level <= 0.5:
-            return
-
-        pts = [
-            (min(self.wall_right, self.wall_left + i * WAVE_BIN_WIDTH), self._surface_y_at_col(i))
-            for i in range(self.num_cols)
-        ]
-        fill_path = self._build_smooth_wave_path(pts, close_to_bottom=True)
-
-        # 1) 맑고 투명한 청록색 깊이 그라데이션
-        #    뒷레이어와 중첩 시 수면 약 87% 투명(alpha 0.13), 깊은 곳 약 74% 투명(alpha 0.26)
-        top_c = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.14, 0.60, 0.68, 0.08)
-        bot_c = NSColor.colorWithCalibratedRed_green_blue_alpha_(0.03, 0.28, 0.38, 0.19)
-        grad = NSGradient.alloc().initWithStartingColor_endingColor_(bot_c, top_c)
-        grad.drawInBezierPath_angle_(fill_path, 90.0)
-
-        # 2) 수중 카우스틱(물결 빛 무늬) & 은은한 수중 빛줄기 — 물 영역 내부로만 클리핑
-        if self.water_level >= 10.0:
-            ctx = NSGraphicsContext.currentContext()
-            ctx.saveGraphicsState()
-            fill_path.addClip()
-            self._draw_underwater_caustics(pts)
-            ctx.restoreGraphicsState()
-
-        # 3) 수면 윤슬 (기존의 균일하고 굵은 흰 선 제거 -> 물결 각도별 자연스러운 부분 반사)
-        self._draw_surface_glint(pts)
-
-        # 4) 빗방울 착수 잔물결 (은은한 타원형 수면 반사)
-        self._draw_surface_ripples()
-
-    def _draw_underwater_caustics(self, surface_pts):
-        """움직이는 물결에 맞춰 변화하는 은은한 수중 빛 굴절·카우스틱을 그립니다."""
-        t = self.elapsed_time
-        base_y = self.dock_bottom
-
-        # A) 아주 은은한 사선 수중 빛줄기 (과도한 번쩍임 없이 깊이감 부여)
-        beam_count = 4
-        span = self.ocean_width
-        for b in range(beam_count):
-            bx = self.wall_left + ((b + 0.35) / beam_count) * span + math.sin(t * 0.45 + b * 1.9) * 38.0
-            top_y = self._surface_y_at(bx)
-            bw_top = 26.0 + 8.0 * math.sin(t * 0.8 + b)
-            bw_bot = bw_top * 2.1
-            slant = 28.0
-
-            beam = NSBezierPath.bezierPath()
-            beam.moveToPoint_(NSMakePoint(bx - bw_top * 0.5, top_y))
-            beam.lineToPoint_(NSMakePoint(bx + bw_top * 0.5, top_y))
-            beam.lineToPoint_(NSMakePoint(bx + slant + bw_bot * 0.5, base_y))
-            beam.lineToPoint_(NSMakePoint(bx + slant - bw_bot * 0.5, base_y))
-            beam.closePath()
-
-            beam_alpha = 0.028 + 0.014 * (0.5 + 0.5 * math.sin(t * 1.1 + b * 2.3))
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(
-                0.68, 0.96, 0.98, beam_alpha
-            ).setFill()
-            beam.fill()
-
-        # B) 물결과 연동되어 흔들리는 부드러운 카우스틱 빛 리본 2겹 (부드러운 외곽광 + 은은한 중심선)
-        layers = [
-            (0.68, 4.2, 0.036, 1.3, 0.070, 0.32, 1.55, 0.0),
-            (0.36, 5.0, 0.028, 1.6, 0.050, 0.25, -1.15, 2.2),
-        ]
-        for depth_ratio, glow_w, glow_a, core_w, core_a, freq, speed, phase in layers:
-            cpath = NSBezierPath.bezierPath()
-            started = False
-            for i in range(0, len(surface_pts), 2):
-                x, sy = surface_pts[i]
-                local_depth = max(0.0, sy - base_y)
-                if local_depth < 8.0:
-                    continue
-                wave_shift = self.wave_y[i] * 0.45
-                undulate = math.sin(i * freq + t * speed + phase) * (local_depth * 0.09)
-                cy = base_y + local_depth * depth_ratio + undulate + wave_shift * 0.3
-                pt = NSMakePoint(x, cy)
-                if not started:
-                    cpath.moveToPoint_(pt)
-                    started = True
-                else:
-                    cpath.lineToPoint_(pt)
-            if started:
-                NSColor.colorWithCalibratedRed_green_blue_alpha_(
-                    0.56, 0.94, 0.98, glow_a
-                ).setStroke()
-                cpath.setLineWidth_(glow_w)
-                cpath.stroke()
-                NSColor.colorWithCalibratedRed_green_blue_alpha_(
-                    0.76, 0.98, 1.0, core_a
-                ).setStroke()
-                cpath.setLineWidth_(core_w)
-                cpath.stroke()
-
-    def _draw_surface_glint(self, pts):
-        """물결의 기울기와 높이에 따라 빛이 부분적으로 반짝이는 실제 바다 윤슬을 그립니다."""
-        t = self.elapsed_time
-        mean_y = self.dock_bottom + self.water_level
-
-        # 1) 라이트·다크 모드 모두에서 수면 출렁임이 부드럽게 인지되는 얇은 청록 수면선
-        soft_edge = self._build_smooth_wave_path(pts, close_to_bottom=False)
-        NSColor.colorWithCalibratedRed_green_blue_alpha_(0.08, 0.46, 0.58, 0.24).setStroke()
-        soft_edge.setLineWidth_(1.1)
-        soft_edge.stroke()
-
-        # 2) 물결 각도 기반 윤슬(부분 반짝임) — 구간별로 강도와 두께가 자연스럽게 변화
-        for i in range(len(pts) - 1):
-            x0, y0 = pts[i]
-            x1, y1 = pts[i + 1]
-            dx = max(1.0, x1 - x0)
-            slope = (y1 - y0) / dx
-            y_mid = (y0 + y1) * 0.5
-
-            # 완만한 마루(crest)와 빛을 받는 살짝 기울어진 면에서 윤슬 강화
-            crest_boost = max(0.0, min(1.0, (y_mid - mean_y + 2.5) / 7.5))
-            angle_catch = max(0.0, 1.0 - abs(slope - 0.08) * 3.8)
-            shimmer = 0.5 + 0.5 * math.sin(i * 0.72 + t * 2.3) * math.cos(i * 0.31 - t * 1.4)
-
-            glint = angle_catch * (0.35 + 0.65 * crest_boost) * shimmer
-            if glint < 0.22:
-                continue
-
-            alpha = min(0.56, (glint - 0.18) * 0.72)
-            seg = NSBezierPath.bezierPath()
-            seg.moveToPoint_(NSMakePoint(x0, y0))
-            seg.lineToPoint_(NSMakePoint(x1, y1))
-            # 은은한 수면 반사광 + 얇은 윤슬 하이라이트
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.60, 0.95, 0.98, alpha * 0.32).setStroke()
-            seg.setLineWidth_(2.4 + glint * 1.4)
-            seg.stroke()
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.90, 0.99, 1.0, alpha).setStroke()
-            seg.setLineWidth_(0.9 + glint * 0.9)
-            seg.stroke()
-
-    def _draw_surface_ripples(self):
-        for rp in self.ripples:
-            prog = rp.age / rp.duration
-            rx = 5.0 + rp.max_rx * prog
-            ry = max(1.6, rx * 0.18)
-            fade = (1.0 - prog) * (1.0 - prog)
-            alpha = 0.46 * fade
-            if alpha <= 0.02:
-                continue
-            sy = self._surface_y_at(rp.x)
-
-            # 흰 화면에서도 선명하게 보이는 깊은 청록 잔물결 그림자 고리
-            shadow_ring = NSBezierPath.bezierPathWithOvalInRect_(
-                NSMakeRect(rp.x - rx, sy - ry * 0.6 - 0.8, rx * 2.0, ry * 2.0)
-            )
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.06, 0.44, 0.56, alpha * 0.80).setStroke()
-            shadow_ring.setLineWidth_(1.1)
-            shadow_ring.stroke()
-
-            # 어두운 화면에서 반짝이는 연한 아쿠아 하이라이트 고리
-            light_ring = NSBezierPath.bezierPathWithOvalInRect_(
-                NSMakeRect(rp.x - rx, sy - ry * 0.6 + 0.5, rx * 2.0, ry * 2.0)
-            )
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.84, 0.98, 1.0, alpha * 0.85).setStroke()
-            light_ring.setLineWidth_(0.9)
-            light_ring.stroke()
-
-    def _draw_creature(self, c: SeaCreature):
-        """꼬리·지느러미 애니메이션 프레임으로 거북이·돌고래를 자연스럽게 렌더링합니다."""
-        x, y = c.body.position
-        r = c.radius
-        frames = self.assets.get(f"{c.kind}_frames")
-        if frames:
-            idx = int((c.anim_phase / math.tau) * len(frames)) % len(frames)
-            img = frames[idx]
-        else:
-            img = self.assets.get(c.kind)
-        if img is None:
-            return
-
-        ctx = NSGraphicsContext.currentContext()
-        ctx.saveGraphicsState()
-
-        tf = NSAffineTransform.transform()
-        tf.translateXBy_yBy_(x, y)
-        if not c.facing_right:
-            tf.scaleXBy_yBy_(-1.0, 1.0)
-        tf.rotateByRadians_(c.visual_tilt)
-        tf.concat()
-
-        drain_fade = min(1.0, self.water_level / 20.0) if self.is_draining else 1.0
-        submerged_alpha = 0.94 - (c.submersion * 0.11)
-        img.drawInRect_fromRect_operation_fraction_(
-            NSMakeRect(-r, -r, r * 2, r * 2), NSZeroRect, 2, submerged_alpha * drain_fade
-        )
-        ctx.restoreGraphicsState()
-
-    def _draw_raindrops(self):
-        """실제 물방울처럼 투명한 내부, 얇은 굴절 테두리, 작은 반사광으로 그립니다."""
-        for r in self.raindrops:
-            px, py = r.x, r.y
-            s = r.scale
-            drop = NSBezierPath.bezierPath()
-            drop.moveToPoint_(NSMakePoint(px, py + 10.0 * s))
-            drop.curveToPoint_controlPoint1_controlPoint2_(
-                NSMakePoint(px, py - 4.5 * s),
-                NSMakePoint(px + 4.4 * s, py + 1.2 * s),
-                NSMakePoint(px + 4.1 * s, py - 4.5 * s),
-            )
-            drop.curveToPoint_controlPoint1_controlPoint2_(
-                NSMakePoint(px, py + 10.0 * s),
-                NSMakePoint(px - 4.1 * s, py - 4.5 * s),
-                NSMakePoint(px - 4.4 * s, py + 1.2 * s),
-            )
-            drop.closePath()
-
-            # 투명한 물방울 내부
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.48, 0.84, 0.92, 0.24).setFill()
-            drop.fill()
-
-            # 얇은 유리빛 외곽 굴절선 (라이트·다크 모드 모두 선명)
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.22, 0.66, 0.78, 0.46).setStroke()
-            drop.setLineWidth_(0.85)
-            drop.stroke()
-
-            # 작은 반사광 하이라이트
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.95, 1.0, 1.0, 0.72).setFill()
-            NSBezierPath.bezierPathWithOvalInRect_(
-                NSMakeRect(px - 1.4 * s, py - 1.1 * s, 1.4 * s, 2.6 * s)
-            ).fill()
-
-    def _draw_splashes(self):
-        for s in self.splashes:
-            rect = NSMakeRect(s.x - s.radius, s.y - s.radius, s.radius * 2, s.radius * 2)
-            path = NSBezierPath.bezierPathWithOvalInRect_(rect)
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(
-                0.55, 0.88, 0.95, s.alpha * 0.65
-            ).setFill()
-            path.fill()
-            # 흰 화면에서도 톡 튀는 물방울이 보이도록 얇은 청록 굴절 테두리 추가
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(
-                0.10, 0.50, 0.62, s.alpha * 0.85
-            ).setStroke()
-            path.setLineWidth_(0.8)
-            path.stroke()
-
-    def _draw_bubbles(self):
-        for b in self.bubbles:
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(
-                0.85, 0.98, 1.0, b.alpha
-            ).setStroke()
-            bp = NSBezierPath.bezierPathWithOvalInRect_(
-                NSMakeRect(b.x - b.radius, b.y - b.radius, b.radius * 2, b.radius * 2)
-            )
-            bp.setLineWidth_(0.85)
-            bp.stroke()
+        trig_r = self._current_trigger_rect()
+        trig_nsrect = NSMakeRect(*trig_r)
+        if NSIntersectsRect(rect, trig_nsrect):
+            self._draw_trigger_button()
 
     def _draw_trigger_button(self):
         bx, by = self.trigger_x, self.trigger_y
         r = TRIGGER_RADIUS + (1.5 if self.trigger_hover else 0.0)
 
+        style = self.theme.trigger_style or {}
+        bg_r, bg_g, bg_b = style.get("bg_rgb", (0.05, 0.22, 0.30))
+        bd_r, bd_g, bd_b = style.get("border_rgb", (0.62, 0.90, 0.96))
+
         bg_alpha = 0.84 if self.trigger_hover else 0.56
-        NSColor.colorWithCalibratedRed_green_blue_alpha_(0.05, 0.22, 0.30, bg_alpha).setFill()
+        if self.paused:
+            bg_alpha *= 0.65
+
+        NSColor.colorWithCalibratedRed_green_blue_alpha_(
+            bg_r, bg_g, bg_b, bg_alpha
+        ).setFill()
         btn_path = NSBezierPath.bezierPathWithOvalInRect_(
-            NSMakeRect(bx - r, by - r, r * 2, r * 2)
+            NSMakeRect(bx - r, by - r, r * 2.0, r * 2.0)
         )
         btn_path.fill()
 
-        NSColor.colorWithCalibratedRed_green_blue_alpha_(0.62, 0.90, 0.96, 0.42).setStroke()
-        btn_path.setLineWidth_(1.2)
+        # 작업 집중 모드 활성화 시 따뜻한 주황 테두리로 은은하게 표시
+        if self.settings.focus_mode:
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                1.0, 0.78, 0.32, 0.78
+            ).setStroke()
+            btn_path.setLineWidth_(1.8)
+        else:
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                bd_r, bd_g, bd_b, 0.45
+            ).setStroke()
+            btn_path.setLineWidth_(1.2)
         btn_path.stroke()
 
-        btn_img = self.assets.get("sea_turtle")
+        btn_img = self.theme.get_trigger_icon()
         if btn_img is not None:
             ir = r * 0.82
             btn_img.drawInRect_fromRect_operation_fraction_(
-                NSMakeRect(bx - ir, by - ir, ir * 2, ir * 2),
+                NSMakeRect(bx - ir, by - ir, ir * 2.0, ir * 2.0),
                 NSZeroRect,
                 2,
-                0.95,
+                0.70 if self.paused else 0.95,
             )
 
         if self.trigger_hover:
-            if self.has_accessibility:
-                tip = f"수위 {int(self.water_level)}px · 바다생물 {len(self.creatures)} · 우클릭:메뉴(비우기/종료)"
-            else:
-                tip = "타자 권한 필요 · 우클릭:메뉴(권한설정/종료)"
-
-            tip_attrs = {
-                NSFontAttributeName: NSFont.systemFontOfSize_(11.5),
-                NSForegroundColorAttributeName: NSColor.whiteColor(),
-            }
+            tip = self.theme.get_tooltip(
+                self.has_accessibility, self.paused, self.settings.focus_mode
+            )
             ns_tip = NSString.stringWithString_(tip)
-            tsize = ns_tip.sizeWithAttributes_(tip_attrs)
+            tsize = ns_tip.sizeWithAttributes_(self._tip_attrs)
             pad_x, pad_y = 10.0, 5.0
-            box_w = tsize.width + pad_x * 2
-            box_h = tsize.height + pad_y * 2
+            box_w = float(tsize.width) + pad_x * 2.0
+            box_h = float(tsize.height) + pad_y * 2.0
 
-            box_x = min(self.wall_right - box_w - 10.0, max(self.wall_left + 10.0, bx - box_w / 2.0))
+            box_x = min(
+                self.geometry.wall_right - box_w - 10.0,
+                max(self.geometry.wall_left + 10.0, bx - box_w * 0.5),
+            )
             box_y = by + r + 10.0
 
-            NSColor.colorWithCalibratedRed_green_blue_alpha_(0.05, 0.16, 0.24, 0.88).setFill()
+            self._tip_bg_color.setFill()
             tip_rect = NSMakeRect(box_x, box_y, box_w, box_h)
-            NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(tip_rect, 8.0, 8.0).fill()
+            NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                tip_rect, 8.0, 8.0
+            ).fill()
 
             ns_tip.drawAtPoint_withAttributes_(
                 NSMakePoint(box_x + pad_x, box_y + pad_y),
-                tip_attrs,
+                self._tip_attrs,
             )
 
 
-class StatusMenuDelegate(NSObject):
-    """우클릭 메뉴 및 상단 메뉴바 동작을 처리합니다."""
+# ============================================================================
+# 5. 앱 델리게이트 & 컨트롤러 (메뉴바, 모니터, 라이프사이클, 정리)
+# ============================================================================
+class OverlayAppDelegate(NSObject):
+    """NSApplicationDelegate + NSMenuDelegate + 시스템 알림 수신자입니다."""
 
-    def initWithView_(self, view):
-        self = objc.super(StatusMenuDelegate, self).init()
+    def initWithInitialTheme_lock_(self, initial_theme, lock):
+        self = objc.super(OverlayAppDelegate, self).init()
         if self is None:
             return None
-        self.view = view
+
+        self.initial_theme = initial_theme
+        self.lock = lock
+        self.settings = load_settings()
+        if initial_theme in ("ocean", "snow"):
+            self.settings.theme = initial_theme
+
+        self.window = None
+        self.view = None
+        self.status_item = None
+        self.status_menu = None
+        self.timer = None
+        self.global_monitor = None
+        self.local_monitor = None
+        self._current_cadence = "active"
+        self._observers_registered = False
+        self._torn_down = False
         return self
 
-    def spawnRain_(self, sender):
-        self.view.mark_activity()
-        self.view.spawn_rain(count=10)
+    # ------------------------------------------------------------------------
+    # 앱 시작 및 종료 라이프사이클
+    # ------------------------------------------------------------------------
+    def applicationDidFinishLaunching_(self, notification):
+        try:
+            frame, geometry = compute_screen_geometry()
 
-    def spawnCreature_(self, sender):
-        self.view.mark_activity()
-        self.view.spawn_creature()
-
-    def drainOcean_(self, sender):
-        self.view.trigger_drain_clear(idle=False)
-
-    def openAccessibility_(self, sender):
-        subprocess.Popen(
-            ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]
-        )
-
-    def quitApp_(self, sender):
-        NSApp.terminate_(None)
-
-
-class OceanOverlayApp:
-    """macOS 투명 오버레이 바다 앱 전체 실행 관리"""
-
-    def __init__(self):
-        self.app = NSApplication.sharedApplication()
-        self.app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
-
-        screen = NSScreen.mainScreen()
-        frame = screen.frame()
-
-        self.window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-            frame,
-            NSWindowStyleMaskBorderless,
-            NSBackingStoreBuffered,
-            False,
-        )
-        self.window.setOpaque_(False)
-        self.window.setBackgroundColor_(NSColor.clearColor())
-        self.window.setHasShadow_(False)
-        self.window.setLevel_(NSFloatingWindowLevel)
-        self.window.setCollectionBehavior_(
-            NSWindowCollectionBehaviorCanJoinAllSpaces
-            | NSWindowCollectionBehaviorStationary
-            | NSWindowCollectionBehaviorIgnoresCycle
-        )
-
-        self.view = OceanOverlayView.alloc().initWithFrame_window_(frame, self.window)
-        self.window.setContentView_(self.view)
-        self.window.orderFrontRegardless()
-
-        self._setup_status_bar()
-        self._register_keyboard_monitors()
-
-        self.timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-            1.0 / FPS, self.view, "tick:", None, True
-        )
-
-        signal.signal(signal.SIGINT, lambda *_: NSApp.terminate_(None))
-
-    def _setup_status_bar(self):
-        self.menu_delegate = StatusMenuDelegate.alloc().initWithView_(self.view)
-        self.status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(
-            NSVariableStatusItemLength
-        )
-        self.status_item.button().setTitle_("🌊")
-
-        menu = NSMenu.alloc().init()
-
-        item_rain = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "🌧️ 빗방울 뿌리기", "spawnRain:", ""
-        )
-        item_rain.setTarget_(self.menu_delegate)
-        menu.addItem_(item_rain)
-
-        item_creature = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "🐢 거북이 · 돌고래 퐁당", "spawnCreature:", ""
-        )
-        item_creature.setTarget_(self.menu_delegate)
-        menu.addItem_(item_creature)
-
-        item_drain = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "🌊 썰물로 비우기", "drainOcean:", ""
-        )
-        item_drain.setTarget_(self.menu_delegate)
-        menu.addItem_(item_drain)
-
-        menu.addItem_(NSMenuItem.separatorItem())
-
-        if not self.view.has_accessibility:
-            item_perm = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                "⚙️ 타자 감지 권한 설정 열기", "openAccessibility:", ""
+            self.window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+                frame,
+                NSWindowStyleMaskBorderless,
+                NSBackingStoreBuffered,
+                False,
             )
-            item_perm.setTarget_(self.menu_delegate)
-            menu.addItem_(item_perm)
-            menu.addItem_(NSMenuItem.separatorItem())
+            self.window.setOpaque_(False)
+            self.window.setBackgroundColor_(NSColor.clearColor())
+            self.window.setHasShadow_(False)
+            self.window.setLevel_(NSFloatingWindowLevel)
+            self.window.setCollectionBehavior_(
+                NSWindowCollectionBehaviorCanJoinAllSpaces
+                | NSWindowCollectionBehaviorStationary
+                | NSWindowCollectionBehaviorIgnoresCycle
+            )
 
-        item_quit = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "❌ 바다 오버레이 종료", "quitApp:", "q"
+            theme = create_theme(
+                self.settings.theme, geometry, ASSETS_DIR, self.settings
+            )
+            view_frame = NSMakeRect(0.0, 0.0, geometry.width, geometry.height)
+            self.view = OverlayHostView.alloc().initWithFrame_window_geometry_settings_theme_controller_(
+                view_frame, self.window, geometry, self.settings, theme, self
+            )
+            self.window.setContentView_(self.view)
+            self.window.orderFrontRegardless()
+            self.view.setNeedsDisplay_(True)
+
+            self._setup_status_bar()
+            self._register_keyboard_monitors()
+            self._register_system_observers()
+            self._schedule_timer("active")
+
+            print("=" * 64, flush=True)
+            print(
+                f"{theme.status_icon} 통합 물리 오버레이 실행 중! (현재 테마: {theme.name})",
+                flush=True,
+            )
+            print("=" * 64, flush=True)
+            if not self.view.has_accessibility:
+                print(
+                    "⚠️  [권한 안내] macOS [시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용]에서",
+                    flush=True,
+                )
+                print(
+                    "   바다오버레이 및 Python 권한을 허용해 주세요.",
+                    flush=True,
+                )
+        except Exception:
+            print("[오류] 앱 초기화 중 예외가 발생해 종료합니다:", file=sys.stderr, flush=True)
+            traceback.print_exc()
+            sys.stderr.flush()
+            self.teardown()
+            NSApp.terminate_(None)
+
+    def applicationWillTerminate_(self, notification):
+        self.teardown()
+
+    def teardown(self):
+        """타이머, 이벤트 모니터, 알림 옵저버, 테마 리소스, 메뉴바, 락을 깨끗이 해제합니다."""
+        if self._torn_down:
+            return
+        self._torn_down = True
+
+        if self.timer is not None:
+            try:
+                self.timer.invalidate()
+            except Exception:
+                pass
+            self.timer = None
+
+        self._unregister_keyboard_monitors()
+        self._unregister_system_observers()
+
+        if self.view is not None and self.view.theme is not None:
+            try:
+                self.view.theme.teardown()
+            except Exception:
+                pass
+
+        if self.status_item is not None:
+            try:
+                NSStatusBar.systemStatusBar().removeStatusItem_(self.status_item)
+            except Exception:
+                pass
+            self.status_item = None
+
+        if self.window is not None:
+            try:
+                self.window.orderOut_(None)
+            except Exception:
+                pass
+
+        if self.lock is not None:
+            self.lock.release()
+
+    # ------------------------------------------------------------------------
+    # 적응형 타이머 관리
+    # ------------------------------------------------------------------------
+    def _schedule_timer(self, cadence: str) -> None:
+        if self.timer is not None:
+            self.timer.invalidate()
+            self.timer = None
+        self._current_cadence = cadence
+        interval = CADENCE_INTERVALS.get(cadence, FIXED_DT)
+        self.timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+            interval, self.view, "tick:", None, True
         )
-        item_quit.setTarget_(self.menu_delegate)
-        menu.addItem_(item_quit)
 
-        self.status_item.setMenu_(menu)
+    def set_timer_cadence(self, cadence: str) -> None:
+        if cadence == self._current_cadence and self.timer is not None:
+            return
+        if self.view is None or self._torn_down:
+            return
+        self._schedule_timer(cadence)
 
-    def _handle_key_event(self, event):
-        key_code = event.keyCode()
-        flags = event.modifierFlags()
+    # ------------------------------------------------------------------------
+    # 전역/로컬 키보드 모니터 (문자 내용 절대 미조회)
+    # ------------------------------------------------------------------------
+    def _handle_key_event(self, event) -> None:
+        if self.view is None:
+            return
+        key_code = int(event.keyCode())
+        flags = int(event.modifierFlags())
 
         # 전역 종료 단축키: Ctrl + Option + Q (keyCode 12 = Q)
         ctrl_pressed = bool(flags & (1 << 18))
@@ -1568,15 +1029,19 @@ class OceanOverlayApp:
             NSApp.terminate_(None)
             return
 
+        if self.view.is_effectively_paused():
+            return
+
         self.view.mark_activity()
-
-        # Enter(Return=36, NumPad Enter=76) -> 바다거북 또는 돌고래 등장!
+        # Enter (Return=36, NumPad Enter=76)
         if key_code in (36, 76):
-            self.view.spawn_creature()
+            self.view.theme.on_key_enter()
         else:
-            self.view.spawn_rain(count=1)
+            self.view.theme.on_key_normal()
 
-    def _register_keyboard_monitors(self):
+    def _register_keyboard_monitors(self) -> None:
+        self._unregister_keyboard_monitors()
+
         def global_handler(event):
             self._handle_key_event(event)
 
@@ -1591,29 +1056,467 @@ class OceanOverlayApp:
             NSEventMaskKeyDown, local_handler
         )
 
-    def run(self):
-        print("=" * 64)
-        print("🌊 투명 청록색 바다 & 거북이·돌고래 오버레이 실행 중!")
-        print("=" * 64)
-        if not self.view.has_accessibility:
-            print("⚠️  [권한 안내] macOS [시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용]에서")
-            print("   바다오버레이 및 Python 권한을 허용해 주세요.")
-        else:
-            print("✅ 전역 키보드 감지 권한 확인 완료! 아무 곳에서나 타자를 쳐 보세요.")
-        print("")
-        print("• 일반 타자: 투명한 빗방울 1개가 떨어지며 바다가 서서히 차오름 (최대 125px)")
-        print("• 엔터(Enter) 키: 바다거북 / 돌고래가 등장해 헤엄침")
-        print("• 마우스로 수면 스치기: 자연스러운 물결 발생")
-        print("• 거북이 버튼 우클릭: 썰물 비우기 / 권한 설정 / 종료 메뉴")
-        print("=" * 64)
+    def _unregister_keyboard_monitors(self) -> None:
+        if self.global_monitor is not None:
+            try:
+                NSEvent.removeMonitor_(self.global_monitor)
+            except Exception:
+                pass
+            self.global_monitor = None
+        if self.local_monitor is not None:
+            try:
+                NSEvent.removeMonitor_(self.local_monitor)
+            except Exception:
+                pass
+            self.local_monitor = None
 
-        self.view.spawn_rain(count=4)
-        self.app.run()
+    def on_accessibility_granted(self) -> None:
+        """권한이 False -> True로 바뀌었을 때 키보드 모니터를 즉시 재등록합니다."""
+        self._register_keyboard_monitors()
+        if self.status_menu is not None:
+            self._populate_menu(self.status_menu)
+
+    # ------------------------------------------------------------------------
+    # 시스템 옵저버 (화면/Dock 변경, 잠자기/깨우기, 화면 잠금/해제)
+    # ------------------------------------------------------------------------
+    def _register_system_observers(self) -> None:
+        if self._observers_registered:
+            return
+        self._observers_registered = True
+
+        nc = NSNotificationCenter.defaultCenter()
+        nc.addObserver_selector_name_object_(
+            self,
+            "onScreenParametersChanged:",
+            NSApplicationDidChangeScreenParametersNotification,
+            None,
+        )
+
+        ws_nc = NSWorkspace.sharedWorkspace().notificationCenter()
+        ws_nc.addObserver_selector_name_object_(
+            self,
+            "onSystemPause:",
+            NSWorkspaceWillSleepNotification,
+            None,
+        )
+        ws_nc.addObserver_selector_name_object_(
+            self,
+            "onSystemResume:",
+            NSWorkspaceDidWakeNotification,
+            None,
+        )
+
+        dist_nc = NSDistributedNotificationCenter.defaultCenter()
+        dist_nc.addObserver_selector_name_object_(
+            self,
+            "onSystemPause:",
+            "com.apple.screenIsLocked",
+            None,
+        )
+        dist_nc.addObserver_selector_name_object_(
+            self,
+            "onSystemResume:",
+            "com.apple.screenIsUnlocked",
+            None,
+        )
+
+    def _unregister_system_observers(self) -> None:
+        if not self._observers_registered:
+            return
+        self._observers_registered = False
+        for center in (
+            NSNotificationCenter.defaultCenter(),
+            NSWorkspace.sharedWorkspace().notificationCenter(),
+            NSDistributedNotificationCenter.defaultCenter(),
+        ):
+            try:
+                center.removeObserver_(self)
+            except Exception:
+                pass
+
+    def onScreenParametersChanged_(self, notification):
+        if self.window is None or self.view is None:
+            return
+        frame, geometry = compute_screen_geometry()
+        self.window.setFrame_display_(frame, True)
+        self.view.apply_screen_geometry(frame, geometry)
+
+    def onSystemPause_(self, notification):
+        if self.view is not None:
+            self.view.set_system_paused(True)
+
+    def onSystemResume_(self, notification):
+        if self.view is not None:
+            self.view.set_system_paused(False)
+
+    # ------------------------------------------------------------------------
+    # 통합 메뉴바 & 우클릭 팝업 메뉴
+    # ------------------------------------------------------------------------
+    def _setup_status_bar(self) -> None:
+        self.status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(
+            NSVariableStatusItemLength
+        )
+        btn = self.status_item.button()
+        if btn is not None:
+            btn.setTitle_(self.view.theme.status_icon)
+        self.status_menu = NSMenu.alloc().init()
+        self.status_menu.setDelegate_(self)
+        self._populate_menu(self.status_menu)
+        self.status_item.setMenu_(self.status_menu)
+
+    def menuNeedsUpdate_(self, menu):
+        self._populate_menu(menu)
+
+    def build_menu(self):
+        menu = NSMenu.alloc().init()
+        self._populate_menu(menu)
+        return menu
+
+    def _add_item(
+        self,
+        menu,
+        title: str,
+        action: str | None = None,
+        key_equiv: str = "",
+        checked: bool = False,
+        represented: Any = None,
+        enabled: bool = True,
+    ):
+        item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            title, action or "", key_equiv
+        )
+        if action:
+            item.setTarget_(self)
+        item.setEnabled_(enabled)
+        if checked:
+            item.setState_(NSControlStateValueOn)
+        else:
+            item.setState_(NSControlStateValueOff)
+        if represented is not None:
+            item.setRepresentedObject_(represented)
+        menu.addItem_(item)
+        return item
+
+    def _populate_menu(self, menu) -> None:
+        menu.removeAllItems()
+        if self.view is None:
+            return
+
+        theme = self.view.theme
+        labels = theme.menu_labels or {}
+
+        # 1) 테마 액션 (기본 / 보조 / 비우기)
+        self._add_item(
+            menu,
+            labels.get("primary", "효과 추가"),
+            "actionPrimary:",
+        )
+        self._add_item(
+            menu,
+            labels.get("secondary", "오브젝트 추가"),
+            "actionSecondary:",
+        )
+        self._add_item(
+            menu,
+            labels.get("clear", "화면 비우기"),
+            "actionClear:",
+        )
+
+        menu.addItem_(NSMenuItem.separatorItem())
+
+        # 2) 일시정지 / 작업 집중 모드
+        pause_title = "▶️ 다시 시작" if self.view.paused else "⏸️ 일시정지"
+        self._add_item(menu, pause_title, "togglePause:")
+        self._add_item(
+            menu,
+            "🎯 작업 집중 모드 (모든 영역 클릭 통과)",
+            "toggleFocusMode:",
+            checked=self.settings.focus_mode,
+        )
+
+        menu.addItem_(NSMenuItem.separatorItem())
+
+        # 3) 테마 실시간 전환
+        self._add_item(
+            menu,
+            "🌊 바다 테마 (거북이·돌고래)",
+            "selectTheme:",
+            checked=(self.settings.theme == "ocean"),
+            represented="ocean",
+        )
+        self._add_item(
+            menu,
+            "❄️ 눈 테마 (눈더미·눈사람)",
+            "selectTheme:",
+            checked=(self.settings.theme == "snow"),
+            represented="snow",
+        )
+
+        menu.addItem_(NSMenuItem.separatorItem())
+
+        # 4) 설정 서브메뉴 (투명도 / 최대 높이 / 자동 비우기 / 로그인 시 자동 실행)
+        settings_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "⚙️ 설정", "", ""
+        )
+        settings_sub = NSMenu.alloc().init()
+
+        # 투명도
+        opacity_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            f"투명도 ({int(round(self.settings.opacity * 100))}%)", "", ""
+        )
+        opacity_sub = NSMenu.alloc().init()
+        for label, val in OPACITY_PRESETS:
+            self._add_item(
+                opacity_sub,
+                label,
+                "selectOpacity:",
+                checked=(abs(self.settings.opacity - val) < 0.02),
+                represented=val,
+            )
+        opacity_root.setSubmenu_(opacity_sub)
+        settings_sub.addItem_(opacity_root)
+
+        # 최대 높이
+        height_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            f"최대 높이 ({int(round(self.settings.max_height))}px)", "", ""
+        )
+        height_sub = NSMenu.alloc().init()
+        for label, val in MAX_HEIGHT_PRESETS:
+            self._add_item(
+                height_sub,
+                label,
+                "selectMaxHeight:",
+                checked=(abs(self.settings.max_height - val) < 1.0),
+                represented=val,
+            )
+        height_root.setSubmenu_(height_sub)
+        settings_sub.addItem_(height_root)
+
+        # 자동 비우기(무입력)
+        idle_label = (
+            "끄기"
+            if self.settings.idle_drain_seconds == 0
+            else f"{self.settings.idle_drain_seconds // 60}분"
+        )
+        idle_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            f"자동 비우기 ({idle_label})", "", ""
+        )
+        idle_sub = NSMenu.alloc().init()
+        for label, val in IDLE_DRAIN_PRESETS:
+            self._add_item(
+                idle_sub,
+                label,
+                "selectIdleDrain:",
+                checked=(self.settings.idle_drain_seconds == val),
+                represented=val,
+            )
+        idle_root.setSubmenu_(idle_sub)
+        settings_sub.addItem_(idle_root)
+
+        # 최대 생물 수
+        creatures_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            f"최대 생물 수 ({self.settings.max_creatures}마리)", "", ""
+        )
+        creatures_sub = NSMenu.alloc().init()
+        for label, val in MAX_CREATURES_PRESETS:
+            self._add_item(
+                creatures_sub,
+                label,
+                "selectMaxCreatures:",
+                checked=(self.settings.max_creatures == val),
+                represented=val,
+            )
+        creatures_root.setSubmenu_(creatures_sub)
+        settings_sub.addItem_(creatures_root)
+
+        settings_sub.addItem_(NSMenuItem.separatorItem())
+
+        # 로그인 시 자동 실행
+        self._add_item(
+            settings_sub,
+            "🚀 로그인 시 자동 실행",
+            "toggleLaunchAtLogin:",
+            checked=self.settings.launch_at_login,
+        )
+
+        settings_root.setSubmenu_(settings_sub)
+        menu.addItem_(settings_root)
+
+        menu.addItem_(NSMenuItem.separatorItem())
+
+        # 5) 손쉬운 사용(타자 감지) 권한 상태 & 설정 바로가기
+        if self.view.has_accessibility:
+            self._add_item(
+                menu,
+                "✅ 타자 감지 권한 허용됨",
+                None,
+                enabled=False,
+            )
+        else:
+            self._add_item(
+                menu,
+                "⚠️ 타자 감지 권한 설정 열기",
+                "openAccessibility:",
+            )
+
+        menu.addItem_(NSMenuItem.separatorItem())
+
+        # 6) 종료
+        self._add_item(menu, "❌ 오버레이 종료", "quitApp:", key_equiv="q")
+
+    # ------------------------------------------------------------------------
+    # 메뉴 액션 핸들러
+    # ------------------------------------------------------------------------
+    def actionPrimary_(self, sender):
+        if self.view is not None:
+            self.view.mark_activity()
+            self.view.theme.on_menu_primary()
+
+    def actionSecondary_(self, sender):
+        if self.view is not None:
+            self.view.mark_activity()
+            self.view.theme.on_menu_secondary()
+
+    def actionClear_(self, sender):
+        if self.view is not None:
+            self.view.theme.trigger_clear(idle=False)
+            self.view.wake("active")
+
+    def togglePause_(self, sender):
+        if self.view is not None:
+            self.view.set_user_paused(not self.view.paused)
+
+    def toggleFocusMode_(self, sender):
+        self.settings.focus_mode = not self.settings.focus_mode
+        save_settings(self.settings)
+        if self.view is not None:
+            self.view.on_settings_changed(force_redraw=False)
+            self.view.setNeedsDisplayInRect_(
+                NSMakeRect(*self.view._current_trigger_rect())
+            )
+
+    def selectTheme_(self, sender):
+        target = sender.representedObject()
+        if target:
+            self.switch_theme(str(target))
+
+    def switch_theme(self, theme_name: str) -> None:
+        if theme_name not in ("ocean", "snow") or self.view is None:
+            return
+        if self.settings.theme == theme_name and self.view.theme.name == theme_name:
+            return
+
+        old_theme = self.view.theme
+        if old_theme is not None:
+            old_theme.teardown()
+
+        self.settings.theme = theme_name
+        save_settings(self.settings)
+
+        new_theme = create_theme(
+            theme_name, self.view.geometry, ASSETS_DIR, self.settings
+        )
+        self.view.set_theme(new_theme)
+
+        if self.status_item is not None and self.status_item.button() is not None:
+            self.status_item.button().setTitle_(new_theme.status_icon)
+
+    def selectOpacity_(self, sender):
+        val = sender.representedObject()
+        if val is None:
+            return
+        self.settings.opacity = float(val)
+        self.settings.clamp()
+        save_settings(self.settings)
+        if self.view is not None:
+            self.view.on_settings_changed(force_redraw=True)
+
+    def selectMaxHeight_(self, sender):
+        val = sender.representedObject()
+        if val is None:
+            return
+        self.settings.max_height = float(val)
+        self.settings.clamp()
+        save_settings(self.settings)
+        if self.view is not None:
+            self.view.on_settings_changed(force_redraw=True)
+
+    def selectIdleDrain_(self, sender):
+        val = sender.representedObject()
+        if val is None:
+            return
+        self.settings.idle_drain_seconds = int(val)
+        self.settings.clamp()
+        save_settings(self.settings)
+        if self.view is not None:
+            self.view.on_settings_changed(force_redraw=False)
+
+    def selectMaxCreatures_(self, sender):
+        val = sender.representedObject()
+        if val is None:
+            return
+        self.settings.max_creatures = int(val)
+        self.settings.clamp()
+        save_settings(self.settings)
+        if self.view is not None:
+            self.view.on_settings_changed(force_redraw=True)
+
+    def toggleLaunchAtLogin_(self, sender):
+        desired = not self.settings.launch_at_login
+        ok, msg = sync_launch_agent(desired, resolve_launch_program_args())
+        if ok:
+            self.settings.launch_at_login = desired
+            save_settings(self.settings)
+        print(f"[자동 실행] {msg}")
+
+    def openAccessibility_(self, sender):
+        subprocess.Popen(
+            [
+                "open",
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            ]
+        )
+
+    def quitApp_(self, sender):
+        NSApp.terminate_(None)
+
+
+# ============================================================================
+# 6. 진입점
+# ============================================================================
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--theme", choices=("ocean", "snow"), default=None)
+    args, _ = parser.parse_known_args(argv)
+    return args
+
+
+def main(initial_theme: str | None = None, argv: list[str] | None = None) -> None:
+    if initial_theme is None:
+        parsed = _parse_args(argv)
+        initial_theme = parsed.theme
+
+    lock = acquire_single_instance_lock(LOCK_FILE)
+    if lock is None:
+        print("🌊 오버레이가 이미 실행 중입니다. 중복 실행을 건너뜁니다.")
+        sys.exit(0)
+
+    app = NSApplication.sharedApplication()
+    app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+
+    delegate = OverlayAppDelegate.alloc().initWithInitialTheme_lock_(
+        initial_theme, lock
+    )
+    app.setDelegate_(delegate)
+
+    signal.signal(signal.SIGINT, lambda *_: NSApp.terminate_(None))
+    signal.signal(signal.SIGTERM, lambda *_: NSApp.terminate_(None))
+
+    try:
+        app.run()
+    finally:
+        delegate.teardown()
 
 
 if __name__ == "__main__":
-    if not acquire_single_instance_lock():
-        print("🌊 바다 오버레이가 이미 실행 중입니다! 거북이 버튼 우클릭 메뉴를 확인해 주세요.")
-        sys.exit(0)
-    overlay = OceanOverlayApp()
-    overlay.run()
+    main()
