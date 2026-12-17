@@ -312,9 +312,9 @@ class OverlayHostView(NSView):
         self.has_accessibility = check_accessibility_permission()
         self._last_ax_check = time.monotonic()
 
-        # 고정 타임스텝 물리 누적기 및 적응형 주기 상태
+        # 고정 타임스텝 물리 누적기(monotonic) 및 무입력 판정용 벽시계(time.time: 잠자기 중에도 경과)
         now = time.monotonic()
-        self.last_activity_time = now
+        self.last_activity_wall_time = time.time()
         self.last_tick_time = now
         self.accumulator = 0.0
         self._current_cadence = "active"
@@ -447,7 +447,7 @@ class OverlayHostView(NSView):
             self._update_cadence(cadence)
 
     def mark_activity(self) -> None:
-        self.last_activity_time = time.monotonic()
+        self.last_activity_wall_time = time.time()
         self.theme.cancel_idle_clear()
         self.wake("active")
 
@@ -624,12 +624,12 @@ class OverlayHostView(NSView):
                 return self._invalidate_display([], hover_changed)
             return False
 
-        # 무입력 자동 비우기(Idle Drain) 확인
+        # 무입력 자동 비우기(Idle Drain) 확인 (잠자기 중에도 흐르는 벽시계 time.time() 기준)
         idle_limit = self.settings.idle_drain_seconds
         if (
             idle_limit > 0
             and self.theme.has_content()
-            and (now - self.last_activity_time >= idle_limit)
+            and (time.time() - self.last_activity_wall_time >= idle_limit)
         ):
             self.theme.trigger_clear(idle=True)
             self.wake("active")
@@ -1144,10 +1144,23 @@ class OverlayAppDelegate(NSObject):
     def onSystemPause_(self, notification):
         if self.view is not None:
             self.view.set_system_paused(True)
+        if self.window is not None:
+            self.window.orderOut_(None)
 
     def onSystemResume_(self, notification):
+        if self.window is not None:
+            self.window.orderFrontRegardless()
         if self.view is not None:
             self.view.set_system_paused(False)
+            idle_limit = self.settings.idle_drain_seconds
+            if (
+                idle_limit > 0
+                and not self.view.paused
+                and (time.time() - self.view.last_activity_wall_time >= idle_limit)
+                and self.view.theme.has_content()
+            ):
+                self.view.theme.trigger_clear(idle=True)
+                self.view.wake("active")
 
     # ------------------------------------------------------------------------
     # 통합 메뉴바 & 우클릭 팝업 메뉴
