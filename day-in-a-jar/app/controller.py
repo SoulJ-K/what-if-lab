@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import plistlib
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -33,6 +34,7 @@ from Cocoa import (
     NSEventMaskKeyDown,
     NSEventMaskLeftMouseDown,
     NSEventMaskRightMouseDown,
+    NSFont,
     NSGraphicsContext,
     NSImage,
     NSImageLeft,
@@ -43,11 +45,17 @@ from Cocoa import (
     NSMenuItem,
     NSNotificationCenter,
     NSObject,
+    NSPasteboard,
+    NSPasteboardTypeString,
     NSScreen,
+    NSSecureTextField,
     NSSquareStatusItemLength,
     NSStatusBar,
+    NSTextAlignmentLeft,
+    NSTextField,
     NSTimer,
     NSVariableStatusItemLength,
+    NSView,
     NSWindowDidChangeOcclusionStateNotification,
     NSWindowOcclusionStateVisible,
     NSWorkspace,
@@ -77,6 +85,7 @@ from .models import (
     utc_now_iso,
 )
 from .storage import StorageManager, build_test_preset
+from .sync import GitHubGistSync, SyncConfig, load_sync_config, save_sync_config
 
 
 ACTIVE_FPS = 24.0
@@ -242,6 +251,11 @@ class DayInAJarController(NSObject):
         self._collapse_after_release_jar_id: Optional[str] = None
         self._outside_global_monitor = None
         self._outside_local_monitor = None
+
+        self._sync_config: SyncConfig = load_sync_config()
+        self._sync_client: GitHubGistSync = GitHubGistSync()
+        self._sync_in_flight: bool = False
+        self._sync_last_error: Optional[str] = None
 
         self.engine = FireflyEngine(on_positions_changed=self._on_engine_positions_changed)
 
@@ -559,6 +573,7 @@ class DayInAJarController(NSObject):
             else:
                 jw.view.setCorkOpen_(False)
             self._rebuild_status_menu()
+            self._trigger_background_sync_if_enabled()
             return (True, None)
 
         def _on_close(saved: bool) -> None:
@@ -608,12 +623,15 @@ class DayInAJarController(NSObject):
                 today=self._current_today,
                 reposition_existing=False,
             )
+            if ok:
+                self._trigger_background_sync_if_enabled()
             return (ok, err)
 
         def _on_delete(d_str: str) -> tuple[bool, Optional[str]]:
             ok, err = delete_entry_atomic(self.storage, self.state, jar.id, d_str, engine=self.engine)
             if ok:
                 self._rebuild_status_menu()
+                self._trigger_background_sync_if_enabled()
             return (ok, err)
 
         def _on_close() -> None:
@@ -955,6 +973,45 @@ class DayInAJarController(NSObject):
         autostart_item.setState_(1 if is_login_autostart_enabled() else 0)
         menu.addItem_(autostart_item)
 
+        if self._mode == "prod":
+            sync_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("🔄 iPhone 동기화", None, "")
+            sync_sub = NSMenu.alloc().init()
+
+            if self._sync_in_flight:
+                st_txt = "동기화 중..."
+            elif self._sync_last_error:
+                st_txt = f"⚠️ {self._sync_last_error}"
+            elif self._sync_config.is_configured():
+                last_t = self._sync_config.last_synced_at or "아직 동기화 전"
+                st_txt = f"연결됨 · {last_t}"
+            else:
+                st_txt = "미설정 (오프라인 로컬 모드)"
+
+            st_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(st_txt, None, "")
+            st_item.setEnabled_(False)
+            sync_sub.addItem_(st_item)
+            sync_sub.addItem_(NSMenuItem.separatorItem())
+
+            now_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("🔄 지금 동기화", "menuSyncNow:", "")
+            now_item.setTarget_(self)
+            now_item.setEnabled_(self._sync_config.is_configured() and not self._sync_in_flight)
+            sync_sub.addItem_(now_item)
+
+            cfg_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("⚙️ 동기화 설정...", "menuConfigureSync:", "")
+            cfg_item.setTarget_(self)
+            sync_sub.addItem_(cfg_item)
+
+            if self._sync_config.is_configured():
+                sync_sub.addItem_(NSMenuItem.separatorItem())
+                off_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                    "🔌 동기화 끄기 / 삭제...", "menuDisableSync:", ""
+                )
+                off_item.setTarget_(self)
+                sync_sub.addItem_(off_item)
+
+            sync_root.setSubmenu_(sync_sub)
+            menu.addItem_(sync_root)
+
         menu.addItem_(NSMenuItem.separatorItem())
 
         # Dev Test Mode submenu
@@ -1019,6 +1076,7 @@ class DayInAJarController(NSObject):
             jw.view.setNeedsDisplay_(True)
         self._save_state()
         self._rebuild_status_menu()
+        self._trigger_background_sync_if_enabled()
 
     def ctxHideJar_(self, sender):
         jar_id = str(sender.representedObject())
@@ -1031,6 +1089,7 @@ class DayInAJarController(NSObject):
             jw.hide()
         self._save_state()
         self._rebuild_status_menu()
+        self._trigger_background_sync_if_enabled()
         self._sync_timer_state()
 
     def ctxArchiveJar_(self, sender):
@@ -1053,6 +1112,7 @@ class DayInAJarController(NSObject):
         self.engine.clear_jar(jar.id)
         self._save_state()
         self._rebuild_status_menu()
+        self._trigger_background_sync_if_enabled()
         self._sync_timer_state()
 
     def ctxRestoreJar_(self, sender):
@@ -1069,6 +1129,7 @@ class DayInAJarController(NSObject):
             self.jar_windows[jar.id].show()
         self._save_state()
         self._rebuild_status_menu()
+        self._trigger_background_sync_if_enabled()
         self._sync_timer_state()
 
     def ctxDeleteJar_(self, sender):
@@ -1099,6 +1160,7 @@ class DayInAJarController(NSObject):
         self.engine.clear_jar(jar.id)
         self._save_state()
         self._rebuild_status_menu()
+        self._trigger_background_sync_if_enabled()
         self._sync_timer_state()
 
     def menuToggleJarVisible_(self, sender):
@@ -1117,6 +1179,7 @@ class DayInAJarController(NSObject):
             jw.hide()
         self._save_state()
         self._rebuild_status_menu()
+        self._trigger_background_sync_if_enabled()
         self._sync_timer_state()
 
     def menuNewJar_(self, sender):
@@ -1144,6 +1207,7 @@ class DayInAJarController(NSObject):
         self._create_window_for_jar(new_jar)
         self._save_state()
         self._rebuild_status_menu()
+        self._trigger_background_sync_if_enabled()
         self._sync_timer_state()
 
     def menuToggleAlwaysOnTop_(self, sender):
@@ -1157,6 +1221,208 @@ class DayInAJarController(NSObject):
         ok, err = set_login_autostart_enabled(want_enable)
         if not ok:
             print(f"⚠️ 로그인 자동 실행 설정 실패: {err}", flush=True)
+        self._rebuild_status_menu()
+
+    # ------------------------------------------------------------------
+    # Optional Private GitHub Gist Sync (iPhone <-> Mac)
+    # ------------------------------------------------------------------
+    def _trigger_background_sync_if_enabled(self) -> None:
+        if self._mode != "prod":
+            return
+        if not self._sync_config.is_configured() or self._sync_in_flight:
+            return
+        self._run_sync_in_background(manual=False)
+
+    def _run_sync_in_background(self, manual: bool = False) -> None:
+        if self._mode != "prod" or self._sync_in_flight or not self._sync_config.is_configured():
+            return
+        self._sync_in_flight = True
+        self._sync_last_error = None
+        self._rebuild_status_menu()
+
+        cfg_copy = SyncConfig.from_dict(self._sync_config.to_dict())
+        state_snapshot = AppState.from_dict(self.state.to_dict())
+        storage = self.storage
+
+        def _worker():
+            ok, merged, err = self._sync_client.sync_now(cfg_copy, storage, state_snapshot)
+            payload = {
+                "ok": ok,
+                "merged": merged,
+                "err": err,
+                "last_synced_at": cfg_copy.last_synced_at,
+                "manual": manual,
+            }
+            self.performSelectorOnMainThread_withObject_waitUntilDone_("onSyncCompleted:", payload, False)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def onSyncCompleted_(self, payload):
+        self._sync_in_flight = False
+        ok = bool(payload.get("ok"))
+        manual = bool(payload.get("manual"))
+        err = payload.get("err")
+        merged = payload.get("merged")
+
+        if ok and merged is not None:
+            self._sync_last_error = None
+            self._sync_config.last_synced_at = payload.get("last_synced_at")
+            save_sync_config(self._sync_config)
+            if self._mode == "prod":
+                old_snapshot = self.state.to_dict()
+                new_snapshot = merged.to_dict()
+                self.state = merged
+                if old_snapshot != new_snapshot and self._memo_panel is None and self._detail_panel is None:
+                    self._rebuild_all_windows()
+            if manual:
+                NSApp.activateIgnoringOtherApps_(True)
+                alert = NSAlert.alloc().init()
+                alert.setMessageText_("🔄 iPhone 동기화 완료")
+                alert.setInformativeText_("맥북과 iPhone의 유리병 기록이 안전하게 병합되었습니다.")
+                alert.runModal()
+        else:
+            self._sync_last_error = str(err or "동기화에 실패했습니다.")
+            if manual:
+                NSApp.activateIgnoringOtherApps_(True)
+                alert = NSAlert.alloc().init()
+                alert.setAlertStyle_(NSAlertStyleWarning)
+                alert.setMessageText_("동기화 실패")
+                alert.setInformativeText_(self._sync_last_error)
+                alert.runModal()
+
+        self._rebuild_status_menu()
+
+    def menuSyncNow_(self, sender):
+        self._run_sync_in_background(manual=True)
+
+    def menuConfigureSync_(self, sender):
+        if self._mode != "prod":
+            return
+        NSApp.activateIgnoringOtherApps_(True)
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_("🔄 iPhone 동기화 설정 (Private Gist)")
+        alert.setInformativeText_(
+            "비공개 GitHub Gist로 맥북과 아이폰을 동기화합니다.\n"
+            "Gist ID를 비워 두면 새 비공개 Gist를 자동으로 생성합니다.\n"
+            "(토큰은 이 맥의 전용 설정 파일에만 안전하게 보관됩니다.)"
+        )
+        alert.addButtonWithTitle_("저장 및 연결")
+        alert.addButtonWithTitle_("취소")
+
+        acc = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 320, 76))
+        lbl_tok = NSTextField.labelWithString_("GitHub 토큰 (출입증)")
+        lbl_tok.setFrame_(NSMakeRect(0, 50, 125, 20))
+        lbl_tok.setAlignment_(NSTextAlignmentLeft)
+        lbl_tok.setFont_(NSFont.systemFontOfSize_(11.5))
+        acc.addSubview_(lbl_tok)
+
+        tok_tf = NSSecureTextField.alloc().initWithFrame_(NSMakeRect(130, 48, 186, 24))
+        tok_tf.setStringValue_(self._sync_config.token)
+        tok_tf.setPlaceholderString_("gist 권한 토큰")
+        acc.addSubview_(tok_tf)
+
+        lbl_gid = NSTextField.labelWithString_("Gist ID (선택)")
+        lbl_gid.setFrame_(NSMakeRect(0, 14, 125, 20))
+        lbl_gid.setAlignment_(NSTextAlignmentLeft)
+        lbl_gid.setFont_(NSFont.systemFontOfSize_(11.5))
+        acc.addSubview_(lbl_gid)
+
+        gid_tf = NSTextField.alloc().initWithFrame_(NSMakeRect(130, 12, 186, 24))
+        gid_tf.setStringValue_(self._sync_config.gist_id)
+        gid_tf.setPlaceholderString_("비워두면 자동 생성")
+        acc.addSubview_(gid_tf)
+
+        alert.setAccessoryView_(acc)
+        if alert.runModal() != NSAlertFirstButtonReturn:
+            return
+
+        token = str(tok_tf.stringValue()).strip()
+        gist_id = str(gid_tf.stringValue()).strip()
+        if not token:
+            err_a = NSAlert.alloc().init()
+            err_a.setMessageText_("GitHub 토큰(출입증)을 입력해 주세요.")
+            err_a.runModal()
+            return
+
+        if gist_id:
+            self._sync_config = SyncConfig(
+                enabled=True,
+                gist_id=gist_id,
+                token=token,
+                last_synced_at=self._sync_config.last_synced_at,
+            )
+            save_sync_config(self._sync_config)
+            self._rebuild_status_menu()
+            self._run_sync_in_background(manual=True)
+            return
+
+        # Create a brand-new Private Gist in background
+        self._sync_in_flight = True
+        self._sync_last_error = None
+        self._rebuild_status_menu()
+        state_snapshot = AppState.from_dict(self.state.to_dict())
+
+        def _create_worker():
+            ok, new_gist_id, err = self._sync_client.create_private_gist(token, state_snapshot)
+            payload = {"ok": ok, "gist_id": new_gist_id, "token": token, "err": err}
+            self.performSelectorOnMainThread_withObject_waitUntilDone_("onCreateGistCompleted:", payload, False)
+
+        threading.Thread(target=_create_worker, daemon=True).start()
+
+    def onCreateGistCompleted_(self, payload):
+        self._sync_in_flight = False
+        ok = bool(payload.get("ok"))
+        new_gist_id = payload.get("gist_id")
+        token = payload.get("token") or ""
+        err = payload.get("err")
+
+        if ok and new_gist_id:
+            self._sync_config = SyncConfig(
+                enabled=True,
+                gist_id=str(new_gist_id),
+                token=str(token),
+                last_synced_at=utc_now_iso(),
+            )
+            save_sync_config(self._sync_config)
+            self._sync_last_error = None
+            self._rebuild_status_menu()
+
+            NSApp.activateIgnoringOtherApps_(True)
+            done_a = NSAlert.alloc().init()
+            done_a.setMessageText_("✨ 새 비공개 Gist 연결 완료!")
+            done_a.setInformativeText_(
+                f"생성된 Gist ID:\n{new_gist_id}\n\n"
+                "이 Gist ID와 같은 GitHub 토큰을 아이폰 하루유리병 앱의 [동기화]에 입력하면 바로 연동됩니다."
+            )
+            done_a.addButtonWithTitle_("Gist ID 복사")
+            done_a.addButtonWithTitle_("닫기")
+            if done_a.runModal() == NSAlertFirstButtonReturn:
+                pb = NSPasteboard.generalPasteboard()
+                pb.clearContents()
+                pb.setString_forType_(str(new_gist_id), NSPasteboardTypeString)
+        else:
+            self._sync_last_error = str(err or "Gist 생성에 실패했습니다.")
+            self._rebuild_status_menu()
+            NSApp.activateIgnoringOtherApps_(True)
+            err_a = NSAlert.alloc().init()
+            err_a.setAlertStyle_(NSAlertStyleWarning)
+            err_a.setMessageText_("비공개 Gist 생성 실패")
+            err_a.setInformativeText_(self._sync_last_error)
+            err_a.runModal()
+
+    def menuDisableSync_(self, sender):
+        NSApp.activateIgnoringOtherApps_(True)
+        alert = NSAlert.alloc().init()
+        alert.setAlertStyle_(NSAlertStyleWarning)
+        alert.setMessageText_("iPhone 동기화를 끄고 설정을 삭제할까요?")
+        alert.setInformativeText_("로컬 유리병 기록은 그대로 유지되며, 저장된 토큰과 Gist 연결만 해제됩니다.")
+        alert.addButtonWithTitle_("연결 해제")
+        alert.addButtonWithTitle_("취소")
+        if alert.runModal() != NSAlertFirstButtonReturn:
+            return
+        self._sync_config = SyncConfig(enabled=False, gist_id="", token="", last_synced_at=None)
+        save_sync_config(self._sync_config)
+        self._sync_last_error = None
         self._rebuild_status_menu()
 
     def menuOpenGlowSettings_(self, sender):

@@ -1,0 +1,24 @@
+{
+  "name": "하루유리병 · Day in a Jar",
+  "short_name": "하루유리병",
+  "description": "하루 한 줄을 반딧불이 한 마리로 담는 유리병 기록 앱",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#2F3033",
+  "theme_color": "#2F3033",
+  "icons": [
+    {
+      "src": "./assets/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "./assets/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

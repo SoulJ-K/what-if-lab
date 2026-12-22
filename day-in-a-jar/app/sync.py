@@ -1,0 +1,359 @@
+"""Optional Private GitHub Gist Sync for day-in-a-jar (stdlib only, zero external deps)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import tempfile
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+from .models import AppState, Entry, Jar, utc_now_iso
+from .storage import StorageManager
+
+
+DEFAULT_CONFIG_PATH = (
+    Path.home() / "Library" / "Application Support" / "DayInAJar" / "prod" / "sync_config.json"
+)
+GIST_FILENAME = "day-in-a-jar-store.json"
+GITHUB_API_BASE = "https://api.github.com"
+
+
+@dataclass
+class SyncConfig:
+    """Private GitHub Gist synchronization settings (stored locally with 0o600)."""
+
+    enabled: bool = False
+    gist_id: str = ""
+    token: str = ""
+    last_synced_at: Optional[str] = None
+
+    def is_configured(self) -> bool:
+        return bool(self.gist_id.strip() and self.token.strip())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "gistId": self.gist_id.strip(),
+            "token": self.token.strip(),
+            "lastSyncedAt": self.last_synced_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Optional[dict[str, Any]]) -> "SyncConfig":
+        if not isinstance(data, dict):
+            return cls()
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            gist_id=str(data.get("gistId", "") or "").strip(),
+            token=str(data.get("token", "") or "").strip(),
+            last_synced_at=data.get("lastSyncedAt"),
+        )
+
+
+def load_sync_config(config_path: Optional[Path] = None) -> SyncConfig:
+    """Load SyncConfig from disk; returns disabled default SyncConfig if missing or invalid."""
+    path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+    if not path.is_file():
+        return SyncConfig()
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            raw = json.load(f)
+        return SyncConfig.from_dict(raw)
+    except Exception:
+        return SyncConfig()
+
+
+def save_sync_config(
+    cfg: SyncConfig,
+    config_path: Optional[Path] = None,
+) -> tuple[bool, Optional[str]]:
+    """Atomically save SyncConfig with strict 0o600 owner-only permissions."""
+    path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+    tmp_path: Optional[Path] = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(cfg.to_dict(), ensure_ascii=False, indent=2)
+        fd, tmp_name = tempfile.mkstemp(prefix=".sync_cfg.", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+                tmp_file.write(payload)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
+        return (True, None)
+    except Exception as exc:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return (False, f"동기화 설정 저장에 실패했어요: {exc}")
+
+
+def _entry_timestamp(entry: Entry) -> str:
+    return entry.updated_at or entry.created_at or ""
+
+
+def _jar_meta_timestamp(jar: Jar) -> str:
+    return max(jar.archived_at or "", jar.created_at or "")
+
+
+def _merge_jar(local_jar: Jar, remote_jar: Jar) -> Jar:
+    """Merge two versions of the same jar deterministically (per-date LWW, keep Mac layout)."""
+    use_remote_meta = _jar_meta_timestamp(remote_jar) > _jar_meta_timestamp(local_jar)
+    meta_src = remote_jar if use_remote_meta else local_jar
+
+    merged_entries: dict[str, Entry] = {}
+    all_dates = sorted(set(local_jar.entries.keys()) | set(remote_jar.entries.keys()))
+    for d in all_dates:
+        l_entry = local_jar.entries.get(d)
+        r_entry = remote_jar.entries.get(d)
+        if l_entry is not None and r_entry is None:
+            merged_entries[d] = copy.deepcopy(l_entry)
+        elif r_entry is not None and l_entry is None:
+            merged_entries[d] = copy.deepcopy(r_entry)
+        elif l_entry is not None and r_entry is not None:
+            if _entry_timestamp(r_entry) > _entry_timestamp(l_entry):
+                winner = copy.deepcopy(r_entry)
+                # Preserve Mac desktop firefly anchor so desktop jar doesn't jump unnecessarily
+                winner.firefly = copy.deepcopy(l_entry.firefly)
+                merged_entries[d] = winner
+            else:
+                merged_entries[d] = copy.deepcopy(l_entry)
+
+    # Preserve archived status if the newer metadata archived it; otherwise keep local visibility
+    merged_status = meta_src.status
+    merged_archived_at = meta_src.archived_at
+    merged_visible = False if merged_status == "archived" else local_jar.is_visible
+
+    return Jar(
+        id=local_jar.id,
+        name=meta_src.name,
+        start_date=meta_src.start_date,
+        end_date=meta_src.end_date,
+        status=merged_status,
+        is_visible=merged_visible,
+        glass_tone=local_jar.glass_tone,
+        skin_id=local_jar.skin_id,
+        layout=copy.deepcopy(local_jar.layout),
+        entries=merged_entries,
+        created_at=min(local_jar.created_at, remote_jar.created_at)
+        if (local_jar.created_at and remote_jar.created_at)
+        else (local_jar.created_at or remote_jar.created_at),
+        archived_at=merged_archived_at,
+    )
+
+
+def merge_app_states(local: AppState, remote: AppState) -> AppState:
+    """Deterministic per-jar & per-date last-write-wins merge preserving Mac desktop layouts."""
+    remote_by_id = {j.id: j for j in remote.jars}
+    merged_jars: list[Jar] = []
+    seen_ids: set[str] = set()
+
+    for l_jar in local.jars:
+        seen_ids.add(l_jar.id)
+        r_jar = remote_by_id.get(l_jar.id)
+        if r_jar is None:
+            merged_jars.append(copy.deepcopy(l_jar))
+        else:
+            merged_jars.append(_merge_jar(l_jar, r_jar))
+
+    for r_jar in remote.jars:
+        if r_jar.id not in seen_ids:
+            merged_jars.append(copy.deepcopy(r_jar))
+
+    cfg = copy.deepcopy(local.firefly_config) if local.firefly_config is not None else copy.deepcopy(remote.firefly_config)
+    return AppState(
+        schema_version=max(local.schema_version, remote.schema_version),
+        firefly_config=cfg,
+        jars=merged_jars,
+    )
+
+
+def _sanitize_error_message(msg: str, token: str) -> str:
+    """Ensure the secret GitHub token is never leaked in any error message."""
+    clean = str(msg)
+    tok = token.strip()
+    if tok and tok in clean:
+        clean = clean.replace(tok, "***")
+    return clean
+
+
+def _format_http_error(code: int) -> str:
+    if code == 401:
+        return "GitHub 토큰이 올바르지 않거나 만료되었어요. 토큰을 다시 확인해 주세요."
+    if code == 403:
+        return "GitHub 접근 권한이 부족해요. 토큰에 gist 권한이 켜져 있는지 확인해 주세요."
+    if code == 404:
+        return "지정한 Gist ID를 찾을 수 없어요. Gist ID와 토큰 권한을 확인해 주세요."
+    if code == 422:
+        return "Gist 요청 형식을 처리하지 못했어요. 잠시 후 다시 시도해 주세요."
+    return f"GitHub 동기화 중 오류가 발생했어요 (HTTP {code})."
+
+
+class GitHubGistSync:
+    """Private GitHub Gist sync client using Python stdlib urllib.request only."""
+
+    def __init__(self, api_base: str = GITHUB_API_BASE, timeout_sec: float = 12.0) -> None:
+        self.api_base = api_base.rstrip("/")
+        self.timeout_sec = timeout_sec
+
+    def _headers(self, token: str) -> dict[str, str]:
+        return {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token.strip()}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "DayInAJar-Mac/1.0",
+            "Content-Type": "application/json; charset=utf-8",
+        }
+
+    def _request_json(
+        self,
+        method: str,
+        url: str,
+        token: str,
+        body: Optional[dict[str, Any]] = None,
+    ) -> tuple[bool, Optional[dict[str, Any]], Optional[str]]:
+        data_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(url, data=data_bytes, headers=self._headers(token), method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                raw_text = resp.read().decode("utf-8")
+                return (True, json.loads(raw_text) if raw_text.strip() else {}, None)
+        except urllib.error.HTTPError as exc:
+            return (False, None, _format_http_error(exc.code))
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return (
+                False,
+                None,
+                "네트워크 연결을 확인해 주세요. 오프라인 상태에서도 로컬 기록은 안전하게 유지돼요.",
+            )
+        except Exception as exc:
+            return (False, None, _sanitize_error_message(f"동기화 처리 중 오류가 발생했어요: {exc}", token))
+
+    def create_private_gist(
+        self,
+        token: str,
+        state: AppState,
+    ) -> tuple[bool, Optional[str], Optional[str]]:
+        """Create a new private (`public: false`) GitHub Gist containing GIST_FILENAME."""
+        tok = token.strip()
+        if not tok:
+            return (False, None, "GitHub 토큰을 입력해 주세요.")
+
+        content = json.dumps(state.to_dict(), ensure_ascii=False, indent=2)
+        payload = {
+            "description": "Day in a Jar (하루유리병) 비공개 동기화 데이터",
+            "public": False,
+            "files": {
+                GIST_FILENAME: {"content": content},
+            },
+        }
+        ok, data, err = self._request_json("POST", f"{self.api_base}/gists", tok, body=payload)
+        if not ok or not isinstance(data, dict):
+            return (False, None, err or "비공개 Gist 생성에 실패했어요.")
+        gist_id = str(data.get("id") or "").strip()
+        if not gist_id:
+            return (False, None, "생성된 Gist ID를 확인할 수 없어요.")
+        return (True, gist_id, None)
+
+    def fetch_remote_state(
+        self,
+        cfg: SyncConfig,
+    ) -> tuple[bool, Optional[AppState], Optional[str]]:
+        """Fetch and parse AppState from the configured private GitHub Gist."""
+        if not cfg.is_configured():
+            return (False, None, "Gist ID와 GitHub 토큰을 먼저 설정해 주세요.")
+
+        url = f"{self.api_base}/gists/{cfg.gist_id.strip()}"
+        ok, data, err = self._request_json("GET", url, cfg.token)
+        if not ok or not isinstance(data, dict):
+            return (False, None, err or "원격 데이터를 불러오지 못했어요.")
+
+        files = data.get("files", {})
+        if not isinstance(files, dict) or GIST_FILENAME not in files:
+            # Gist exists but doesn't have our store file yet -> treat as empty remote state
+            return (True, AppState(), None)
+
+        file_info = files[GIST_FILENAME]
+        content = file_info.get("content") if isinstance(file_info, dict) else None
+        if isinstance(file_info, dict) and file_info.get("truncated") and file_info.get("raw_url"):
+            req = urllib.request.Request(
+                str(file_info["raw_url"]),
+                headers=self._headers(cfg.token),
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                    content = resp.read().decode("utf-8")
+            except urllib.error.HTTPError as exc:
+                return (False, None, _format_http_error(exc.code))
+            except Exception:
+                return (False, None, "원격 동기화 파일을 읽지 못했어요.")
+
+        if not isinstance(content, str) or not content.strip():
+            return (True, AppState(), None)
+
+        try:
+            parsed = json.loads(content)
+            return (True, AppState.from_dict(parsed), None)
+        except Exception as exc:
+            return (False, None, _sanitize_error_message(f"원격 데이터 형식이 올바르지 않아요: {exc}", cfg.token))
+
+    def push_state(self, cfg: SyncConfig, state: AppState) -> tuple[bool, Optional[str]]:
+        """Push AppState JSON to the configured private GitHub Gist."""
+        if not cfg.is_configured():
+            return (False, "Gist ID와 GitHub 토큰을 먼저 설정해 주세요.")
+
+        url = f"{self.api_base}/gists/{cfg.gist_id.strip()}"
+        content = json.dumps(state.to_dict(), ensure_ascii=False, indent=2)
+        payload = {
+            "files": {
+                GIST_FILENAME: {"content": content},
+            }
+        }
+        ok, _, err = self._request_json("PATCH", url, cfg.token, body=payload)
+        if not ok:
+            return (False, err or "원격 저장에 실패했어요.")
+        return (True, None)
+
+    def sync_now(
+        self,
+        cfg: SyncConfig,
+        storage: StorageManager,
+        local_state: AppState,
+    ) -> tuple[bool, Optional[AppState], Optional[str]]:
+        """Run full sync cycle: fetch -> merge -> atomic local save -> push -> update last_synced_at."""
+        if storage.mode != "prod":
+            return (False, None, "테스트 모드에서는 동기화를 실행하지 않아요.")
+        if not cfg.is_configured():
+            return (False, None, "Gist ID와 GitHub 토큰을 먼저 설정해 주세요.")
+
+        ok_fetch, remote_state, fetch_err = self.fetch_remote_state(cfg)
+        if not ok_fetch or remote_state is None:
+            return (False, None, fetch_err)
+
+        merged = merge_app_states(local_state, remote_state)
+
+        ok_save, save_err = storage.save(merged)
+        if not ok_save:
+            return (False, None, save_err or "병합된 데이터를 로컬에 저장하지 못했어요.")
+
+        ok_push, push_err = self.push_state(cfg, merged)
+        if not ok_push:
+            return (False, merged, push_err)
+
+        cfg.last_synced_at = utc_now_iso()
+        return (True, merged, None)
