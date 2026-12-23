@@ -305,6 +305,7 @@ class AppState:
     schema_version: int = SCHEMA_VERSION
     firefly_config: FireflyConfig = field(default_factory=FireflyConfig)
     jars: list[Jar] = field(default_factory=list)
+    show_menubar_icon: bool = True
 
     def get_jar(self, jar_id: str) -> Optional[Jar]:
         for jar in self.jars:
@@ -317,6 +318,7 @@ class AppState:
             "schemaVersion": self.schema_version,
             "settings": {
                 "firefly": self.firefly_config.to_dict(),
+                "showMenubarIcon": bool(self.show_menubar_icon),
             },
             "jars": [jar.to_dict() for jar in self.jars],
         }
@@ -327,12 +329,14 @@ class AppState:
         firefly_cfg = FireflyConfig.from_dict(
             settings.get("firefly") if isinstance(settings, dict) else None
         )
+        show_icon = bool(settings.get("showMenubarIcon", True)) if isinstance(settings, dict) else True
         raw_jars = data.get("jars", []) if isinstance(data, dict) else []
         jars = [Jar.from_dict(item) for item in raw_jars if isinstance(item, dict)]
         return cls(
             schema_version=int(data.get("schemaVersion", SCHEMA_VERSION)),
             firefly_config=firefly_cfg,
             jars=jars,
+            show_menubar_icon=show_icon,
         )
 
 

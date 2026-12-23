@@ -764,6 +764,13 @@ class DayInAJarController(NSObject):
         glow_item.setTarget_(self)
         menu.addItem_(glow_item)
 
+        icon_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "📌 상단 메뉴바 아이콘 표시", "menuToggleMenubarIcon:", ""
+        )
+        icon_item.setTarget_(self)
+        icon_item.setState_(1 if self.state.show_menubar_icon else 0)
+        menu.addItem_(icon_item)
+
         test_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("🧪 개발자 테스트 모드", None, "")
         test_root.setSubmenu_(self._build_test_mode_submenu())
         menu.addItem_(test_root)
@@ -795,6 +802,9 @@ class DayInAJarController(NSObject):
     # ------------------------------------------------------------------
     # Menu Bar (NSStatusBar)
     # ------------------------------------------------------------------
+    def _should_show_menubar_icon(self) -> bool:
+        return bool(getattr(self.state, "show_menubar_icon", True))
+
     def _setup_status_bar(self) -> None:
         if self.status_item is not None:
             return
@@ -802,7 +812,7 @@ class DayInAJarController(NSObject):
         self.status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSSquareStatusItemLength)
         # Unique autosaveName prevents collision with other Python apps (e.g. ocean_app.py -> Item-0)
         self.status_item.setAutosaveName_("com.whatiflab.dayinajar.statusitem")
-        self.status_item.setVisible_(True)
+        self.status_item.setVisible_(self._should_show_menubar_icon())
         self.status_menu = NSMenu.alloc().init()
         self.status_item.setMenu_(self.status_menu)
         self._update_status_bar_title()
@@ -823,13 +833,13 @@ class DayInAJarController(NSObject):
                 btn.setImagePosition_(NSImageOnly)
                 btn.setTitle_("")
             btn.setToolTip_("하루유리병 (Day in a Jar)")
-        self.status_item.setVisible_(True)
+        self.status_item.setVisible_(self._should_show_menubar_icon())
 
     def applicationDidFinishLaunching_(self, notification):
         # Create NSStatusItem after NSApp.run() connects to WindowServer (reliable on macOS 27)
         self._setup_status_bar()
         if self.status_item is not None:
-            self.status_item.setVisible_(True)
+            self.status_item.setVisible_(self._should_show_menubar_icon())
             btn = self.status_item.button()
             bf = btn.frame() if btn is not None else None
             wf = btn.window().frame() if (btn is not None and btn.window() is not None) else None
@@ -863,7 +873,7 @@ class DayInAJarController(NSObject):
     def onPostLaunchCheck_(self, timer):
         self._post_launch_timer = None
         if self.status_item is not None:
-            self.status_item.setVisible_(True)
+            self.status_item.setVisible_(self._should_show_menubar_icon())
             btn = self.status_item.button()
             wf = btn.window().frame() if (btn is not None and btn.window() is not None) else None
             print(
@@ -972,6 +982,13 @@ class DayInAJarController(NSObject):
         autostart_item.setTarget_(self)
         autostart_item.setState_(1 if is_login_autostart_enabled() else 0)
         menu.addItem_(autostart_item)
+
+        icon_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "📌 상단 메뉴바 아이콘 표시", "menuToggleMenubarIcon:", ""
+        )
+        icon_item.setTarget_(self)
+        icon_item.setState_(1 if self.state.show_menubar_icon else 0)
+        menu.addItem_(icon_item)
 
         if self._mode == "prod":
             sync_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("🔄 iPhone 동기화", None, "")
@@ -1453,6 +1470,22 @@ class DayInAJarController(NSObject):
 
     def deferredReturnToProd_(self, _arg):
         self._enter_prod_mode()
+
+    def menuToggleMenubarIcon_(self, sender):
+        self.state.show_menubar_icon = not self.state.show_menubar_icon
+        if self.status_item is not None:
+            self.status_item.setVisible_(self._should_show_menubar_icon())
+        self._save_state()
+        self._rebuild_status_menu()
+        if not self.state.show_menubar_icon:
+            alert = NSAlert.alloc().init()
+            alert.setMessageText_("상단 메뉴바 아이콘을 숨겼습니다")
+            alert.setInformativeText_(
+                "유리병은 바탕화면에 그대로 남아 있습니다.\n"
+                "다시 메뉴바에 표시하려면 유리병을 우클릭 → '📌 상단 메뉴바 아이콘 표시'를 눌러 주세요."
+            )
+            alert.addButtonWithTitle_("확인")
+            alert.runModal()
 
     def menuQuit_(self, sender):
         self._flush_dirty_positions()
