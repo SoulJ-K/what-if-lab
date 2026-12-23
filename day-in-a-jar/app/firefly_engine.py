@@ -14,7 +14,9 @@ from .models import (
     FireflyConfig,
     FireflyState,
     Jar,
+    active_entries,
     can_record_date,
+    get_active_entry,
     today_str,
     utc_now_iso,
 )
@@ -419,7 +421,8 @@ class FireflyEngine:
         if v_min > v_max:
             v_min, v_max = v_max, v_min
 
-        dates = list(jar.entries.keys())
+        live_entries = active_entries(jar)
+        dates = list(live_entries.keys())
         n = len(dates)
         self._rng.shuffle(dates)
 
@@ -833,19 +836,20 @@ class FireflyEngine:
         persists the new non-overlapping layout, while queuing a smooth 2.6-3.5s glide
         from their previous visual positions.
         """
-        new_entry = jar.entries.get(new_date)
+        live_entries = active_entries(jar)
+        new_entry = get_active_entry(jar, new_date)
         placed_points: list[Point] = []
         if new_entry is not None:
             placed_points.append((new_entry.firefly.u, new_entry.firefly.v))
 
-        existing_dates = [d for d in jar.entries.keys() if d != new_date]
+        existing_dates = [d for d in live_entries.keys() if d != new_date]
         self._rng.shuffle(existing_dates)
 
         relocated: dict[str, Point] = {}
-        total_count = len(jar.entries)
+        total_count = len(live_entries)
 
         for d in existing_dates:
-            entry = jar.entries[d]
+            entry = live_entries[d]
             old_u, old_v = self.get_live_position(jar.id, entry)
             new_u, new_v = pick_best_candidate_spot(
                 placed_points,
@@ -888,7 +892,8 @@ class FireflyEngine:
         moss_top_y: float,
         hovered_date: Optional[str],
     ) -> None:
-        if not jar.entries:
+        live_entries = active_entries(jar)
+        if not live_entries:
             return
         next_t = self._next_wander_time.get(jar.id)
         if next_t is None:
@@ -904,7 +909,7 @@ class FireflyEngine:
 
         eligible = [
             d
-            for d in jar.entries.keys()
+            for d in live_entries.keys()
             if d != hovered_date and (jar.id, d) not in self._glides
         ]
         if not eligible:
@@ -915,16 +920,16 @@ class FireflyEngine:
         chosen_dates = self._rng.sample(eligible, k=min(num_to_wander, len(eligible)))
 
         for chosen_date in chosen_dates:
-            entry = jar.entries[chosen_date]
+            entry = live_entries[chosen_date]
             old_u, old_v = self.get_live_position(jar.id, entry)
             other_points = [
-                (e.firefly.u, e.firefly.v) for d, e in jar.entries.items() if d != chosen_date
+                (e.firefly.u, e.firefly.v) for d, e in live_entries.items() if d != chosen_date
             ]
             new_u, new_v = pick_best_candidate_spot(
                 other_points,
                 polygon,
                 moss_top_y,
-                existing_count=len(jar.entries),
+                existing_count=len(live_entries),
                 rng=self._rng,
                 candidates=28,
             )
@@ -966,7 +971,7 @@ class FireflyEngine:
 
         samples: list[FireflyRenderSample] = []
 
-        for d, entry in sorted(jar.entries.items()):
+        for d, entry in sorted(active_entries(jar).items()):
             key = (jar.id, d)
             ff = entry.firefly
             is_hovered = d == hovered_date
@@ -1071,7 +1076,7 @@ class FireflyEngine:
         """Return date key of the nearest firefly within max_dist (normalized), or None."""
         best_date: Optional[str] = None
         best_d2 = max_dist * max_dist
-        for d, entry in jar.entries.items():
+        for d, entry in active_entries(jar).items():
             u, v = self.get_live_position(jar.id, entry)
             d2 = (u - norm_x) ** 2 + (v - norm_y) ** 2
             if d2 <= best_d2:
@@ -1125,10 +1130,12 @@ def upsert_entry_atomic(
     entries_snapshot = copy.deepcopy(jar.entries)
     glides_backup = dict(engine._glides) if engine is not None else None
     now_iso = utc_now_iso()
-    is_new = target_date not in jar.entries
+    existing = jar.entries.get(target_date)
+    is_new = existing is None or existing.is_deleted
 
     if is_new:
-        existing_pts = [(e.firefly.u, e.firefly.v) for e in jar.entries.values()]
+        live_entries = active_entries(jar)
+        existing_pts = [(e.firefly.u, e.firefly.v) for e in live_entries.values()]
         rng = engine._rng if engine is not None else None
         ff = create_firefly_state(
             existing_points=existing_pts,
@@ -1143,15 +1150,17 @@ def upsert_entry_atomic(
             created_at=now_iso,
             updated_at=now_iso,
             firefly=ff,
+            deleted_at=None,
         )
         # Pre-compute random repositioning anchors before saving so updated coords persist
-        if reposition_existing and len(jar.entries) > 1:
+        if reposition_existing and len(active_entries(jar)) > 1:
             temp_engine = engine or FireflyEngine()
             temp_engine.reposition_existing_on_add(jar, target_date, polygon, moss_top_y)
     else:
         entry = jar.entries[target_date]
         entry.text = cleaned
         entry.updated_at = now_iso
+        entry.deleted_at = None
 
     ok, err = storage.save(state)  # type: ignore[attr-defined]
     if not ok:
@@ -1175,15 +1184,19 @@ def delete_entry_atomic(
     target_date: str,
     engine: Optional[FireflyEngine] = None,
 ) -> tuple[bool, Optional[str]]:
-    """Delete a single date's entry atomically with rollback on save failure."""
+    """Soft-delete a single date's entry using a deleted_at tombstone for sync safety."""
     jar = state.get_jar(jar_id)
     if jar is None:
         return (False, "유리병을 찾을 수 없어요.")
-    if target_date not in jar.entries:
+    entry = get_active_entry(jar, target_date)
+    if entry is None:
         return (False, "삭제할 기록을 찾을 수 없어요.")
 
     entries_snapshot = copy.deepcopy(jar.entries)
-    del jar.entries[target_date]
+    now_iso = utc_now_iso()
+    entry.text = ""
+    entry.deleted_at = now_iso
+    entry.updated_at = now_iso
 
     ok, err = storage.save(state)  # type: ignore[attr-defined]
     if not ok:

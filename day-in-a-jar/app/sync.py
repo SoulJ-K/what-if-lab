@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from .models import AppState, Entry, Jar, utc_now_iso
+from .models import SCHEMA_VERSION, AppState, Entry, Jar, normalize_iso_utc, utc_now_iso
 from .storage import StorageManager
 
 
@@ -103,16 +103,30 @@ def save_sync_config(
 
 
 def _entry_timestamp(entry: Entry) -> str:
-    return entry.updated_at or entry.created_at or ""
+    return (
+        normalize_iso_utc(entry.updated_at)
+        or normalize_iso_utc(entry.deleted_at)
+        or normalize_iso_utc(entry.created_at)
+        or ""
+    )
 
 
 def _jar_meta_timestamp(jar: Jar) -> str:
-    return max(jar.archived_at or "", jar.created_at or "")
+    return (
+        normalize_iso_utc(jar.updated_at)
+        or max(
+            normalize_iso_utc(jar.deleted_at) or "",
+            normalize_iso_utc(jar.archived_at) or "",
+            normalize_iso_utc(jar.created_at) or "",
+        )
+    )
 
 
 def _merge_jar(local_jar: Jar, remote_jar: Jar) -> Jar:
-    """Merge two versions of the same jar deterministically (per-date LWW, keep Mac layout)."""
-    use_remote_meta = _jar_meta_timestamp(remote_jar) > _jar_meta_timestamp(local_jar)
+    """Merge two versions of the same jar deterministically (per-date LWW with tombstones, keep Mac layout)."""
+    local_meta_ts = _jar_meta_timestamp(local_jar)
+    remote_meta_ts = _jar_meta_timestamp(remote_jar)
+    use_remote_meta = remote_meta_ts > local_meta_ts
     meta_src = remote_jar if use_remote_meta else local_jar
 
     merged_entries: dict[str, Entry] = {}
@@ -127,16 +141,25 @@ def _merge_jar(local_jar: Jar, remote_jar: Jar) -> Jar:
         elif l_entry is not None and r_entry is not None:
             if _entry_timestamp(r_entry) > _entry_timestamp(l_entry):
                 winner = copy.deepcopy(r_entry)
-                # Preserve Mac desktop firefly anchor so desktop jar doesn't jump unnecessarily
-                winner.firefly = copy.deepcopy(l_entry.firefly)
+                # Preserve Mac desktop firefly anchor for live entries so desktop jar doesn't jump unnecessarily
+                if not winner.is_deleted and not l_entry.is_deleted:
+                    winner.firefly = copy.deepcopy(l_entry.firefly)
                 merged_entries[d] = winner
             else:
                 merged_entries[d] = copy.deepcopy(l_entry)
 
-    # Preserve archived status if the newer metadata archived it; otherwise keep local visibility
+    # Keep local visibility except: deleted/archived jars stay hidden, and
+    # a jar that was archived locally but restored to active remotely becomes visible.
     merged_status = meta_src.status
     merged_archived_at = meta_src.archived_at
-    merged_visible = False if merged_status == "archived" else local_jar.is_visible
+    merged_deleted_at = meta_src.deleted_at
+    if merged_deleted_at or merged_status == "archived":
+        merged_visible = False
+    elif local_jar.status == "archived" and merged_status == "active":
+        merged_visible = True
+    else:
+        merged_visible = local_jar.is_visible
+    merged_updated_at = max(local_meta_ts, remote_meta_ts) or utc_now_iso()
 
     return Jar(
         id=local_jar.id,
@@ -145,7 +168,7 @@ def _merge_jar(local_jar: Jar, remote_jar: Jar) -> Jar:
         end_date=meta_src.end_date,
         status=merged_status,
         is_visible=merged_visible,
-        glass_tone=local_jar.glass_tone,
+        glass_tone=meta_src.glass_tone,
         skin_id=local_jar.skin_id,
         layout=copy.deepcopy(local_jar.layout),
         entries=merged_entries,
@@ -153,6 +176,8 @@ def _merge_jar(local_jar: Jar, remote_jar: Jar) -> Jar:
         if (local_jar.created_at and remote_jar.created_at)
         else (local_jar.created_at or remote_jar.created_at),
         archived_at=merged_archived_at,
+        updated_at=merged_updated_at,
+        deleted_at=merged_deleted_at,
     )
 
 
@@ -176,9 +201,10 @@ def merge_app_states(local: AppState, remote: AppState) -> AppState:
 
     cfg = copy.deepcopy(local.firefly_config) if local.firefly_config is not None else copy.deepcopy(remote.firefly_config)
     return AppState(
-        schema_version=max(local.schema_version, remote.schema_version),
+        schema_version=max(local.schema_version, remote.schema_version, SCHEMA_VERSION),
         firefly_config=cfg,
         jars=merged_jars,
+        show_menubar_icon=local.show_menubar_icon,
     )
 
 

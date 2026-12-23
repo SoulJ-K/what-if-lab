@@ -79,7 +79,9 @@ from .models import (
     AppState,
     Jar,
     JarLayout,
+    active_entries,
     create_jar,
+    get_active_entry,
     status_label,
     today_str,
     utc_now_iso,
@@ -307,7 +309,7 @@ class DayInAJarController(NSObject):
         self.jar_windows.clear()
 
         for jar in self.state.jars:
-            if jar.status == "active":
+            if not jar.is_deleted and jar.status == "active":
                 self._create_window_for_jar(jar)
 
         self._update_status_bar_title()
@@ -321,7 +323,7 @@ class DayInAJarController(NSObject):
         self.storage = StorageManager(mode="prod")
         self.state = self.storage.load()
         # Never launch into a completely invisible app if all active jars were previously hidden
-        active_jars = [j for j in self.state.jars if j.status == "active"]
+        active_jars = [j for j in self.state.jars if not j.is_deleted and j.status == "active"]
         if active_jars and not any(j.is_visible for j in active_jars):
             active_jars[0].is_visible = True
             self._save_state()
@@ -513,7 +515,7 @@ class DayInAJarController(NSObject):
             return
 
         self._close_all_transient_panels()
-        roam_bounds = jw.begin_release_canvas(len(jar.entries))
+        roam_bounds = jw.begin_release_canvas(len(active_entries(jar)))
         started = self.engine.start_release(
             jar=jar,
             mouth_point=jw.manifest.mouth_entry_point,
@@ -596,7 +598,8 @@ class DayInAJarController(NSObject):
     def _handle_firefly_click(self, jar_id: str, date_str: str) -> None:
         jar = self.state.get_jar(jar_id)
         jw = self.jar_windows.get(jar_id)
-        if jar is None or jw is None or date_str not in jar.entries:
+        entry = get_active_entry(jar, date_str) if jar is not None else None
+        if jar is None or jw is None or entry is None:
             return
 
         if jw.can_click_expand():
@@ -605,7 +608,6 @@ class DayInAJarController(NSObject):
 
         self._close_all_transient_panels()
 
-        entry = jar.entries[date_str]
         u, v = self.engine.get_live_position(jar.id, entry)
         anchor = jw.screen_point_for_norm(u, v)
 
@@ -899,7 +901,7 @@ class DayInAJarController(NSObject):
         menu.addItem_(NSMenuItem.separatorItem())
 
         # Active jars & prominent top-level Memo Writing
-        active_jars = [j for j in self.state.jars if j.status == "active"]
+        active_jars = [j for j in self.state.jars if not j.is_deleted and j.status == "active"]
         if len(active_jars) == 1:
             memo_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("✍️ 메모 쓰기...", "ctxOpenMemo:", "")
             memo_item.setTarget_(self)
@@ -939,7 +941,7 @@ class DayInAJarController(NSObject):
         menu.addItem_(new_item)
 
         # Archived jars submenu
-        archived_jars = [j for j in self.state.jars if j.status == "archived"]
+        archived_jars = [j for j in self.state.jars if not j.is_deleted and j.status == "archived"]
         arch_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             f"📦 보관한 병 ({len(archived_jars)})", None, ""
         )
@@ -1057,11 +1059,13 @@ class DayInAJarController(NSObject):
         if jar is None:
             return
         jar.glass_tone = str(tone_val)
+        jar.updated_at = utc_now_iso()
         jw = self.jar_windows.get(jar.id)
         if jw is not None:
             jw.view.invalidateStaticCache()
             jw.view.setNeedsDisplay_(True)
         self._save_state()
+        self._trigger_background_sync_if_enabled()
 
     def ctxSetScale_(self, sender):
         jar_id, scale_val = sender.representedObject()
@@ -1087,6 +1091,7 @@ class DayInAJarController(NSObject):
         jar.start_date = res["start_date"]
         jar.end_date = res["end_date"]
         jar.glass_tone = res["glass_tone"]
+        jar.updated_at = utc_now_iso()
         jw = self.jar_windows.get(jar.id)
         if jw is not None:
             jw.view.invalidateStaticCache()
@@ -1120,9 +1125,11 @@ class DayInAJarController(NSObject):
         jar = self.state.get_jar(jar_id)
         if jar is None:
             return
+        now_iso = utc_now_iso()
         jar.status = "archived"
         jar.is_visible = False
-        jar.archived_at = utc_now_iso()
+        jar.archived_at = now_iso
+        jar.updated_at = now_iso
         jw = self.jar_windows.pop(jar.id, None)
         if jw is not None:
             jw.close()
@@ -1140,6 +1147,7 @@ class DayInAJarController(NSObject):
         jar.status = "active"
         jar.is_visible = True
         jar.archived_at = None
+        jar.updated_at = utc_now_iso()
         if jar.id not in self.jar_windows:
             self._create_window_for_jar(jar)
         else:
@@ -1162,7 +1170,7 @@ class DayInAJarController(NSObject):
         alert = NSAlert.alloc().init()
         alert.setAlertStyle_(NSAlertStyleWarning)
         alert.setMessageText_(f"'{jar.name}' 병을 영구 삭제할까요?")
-        alert.setInformativeText_(f"이 병에 담긴 {len(jar.entries)}개의 반딧불이 기록이 모두 삭제되며 되돌릴 수 없습니다.")
+        alert.setInformativeText_(f"이 병에 담긴 {len(active_entries(jar))}개의 반딧불이 기록이 모두 삭제되며 되돌릴 수 없습니다.")
         alert.addButtonWithTitle_("영구 삭제")
         alert.addButtonWithTitle_("취소")
         if alert.runModal() != NSAlertFirstButtonReturn:
@@ -1170,7 +1178,10 @@ class DayInAJarController(NSObject):
 
         if self._expanded_jar_id == jar.id:
             self._collapse_expanded_jar(instant=True)
-        self.state.jars = [j for j in self.state.jars if j.id != jar.id]
+        now_iso = utc_now_iso()
+        jar.deleted_at = now_iso
+        jar.updated_at = now_iso
+        jar.is_visible = False
         jw = self.jar_windows.pop(jar.id, None)
         if jw is not None:
             jw.close()

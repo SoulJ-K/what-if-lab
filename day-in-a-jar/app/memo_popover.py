@@ -56,8 +56,10 @@ from Cocoa import (
 from .models import (
     FireflyConfig,
     Jar,
+    active_entries,
     allowed_date_bounds,
     can_record_date,
+    get_active_entry,
     is_past_end_date,
     parse_date,
     sorted_entry_dates,
@@ -453,9 +455,10 @@ class MemoComposePanel:
     def _pick_default_retroactive_date(self, min_d: str, max_d: str) -> str:
         cur = parse_date(max_d)
         low = parse_date(min_d)
+        live = active_entries(self.jar)
         while cur >= low:
             iso = cur.isoformat()
-            if iso not in self.jar.entries:
+            if iso not in live:
                 return iso
             cur -= _dt.timedelta(days=1)
         return max_d
@@ -570,7 +573,7 @@ class MemoComposePanel:
         chip = f"{_format_korean_date(date_str, self.locked_today)} ▾"
         self.date_btn.setTitle_(chip)
 
-        existing = self.jar.entries.get(date_str)
+        existing = get_active_entry(self.jar, date_str)
         if existing is not None:
             self.text_view.setString_(existing.text)
             self.mode_badge.setStringValue_("수정 모드")
@@ -585,7 +588,7 @@ class MemoComposePanel:
             self._min_date,
             self._max_date,
             self.target_date,
-            set(self.jar.entries.keys()),
+            set(active_entries(self.jar).keys()),
             self._on_calendar_date_selected,
         )
 
@@ -602,7 +605,7 @@ class MemoComposePanel:
                 self._min_date,
                 self._max_date,
                 self.target_date,
-                set(self.jar.entries.keys()),
+                set(active_entries(self.jar).keys()),
                 self._on_calendar_date_selected,
             )
         self._relayout()
@@ -779,7 +782,7 @@ class FireflyDetailPanel:
         self.prev_btn.setEnabled_(idx > 0)
         self.next_btn.setEnabled_(0 <= idx < len(dates) - 1)
         self.date_label.setStringValue_(_format_korean_date(date_str, self.today))
-        entry = self.jar.entries.get(date_str)
+        entry = get_active_entry(self.jar, date_str)
         self.text_view.setString_(entry.text if entry is not None else "")
         self.error_label.setHidden_(True)
 

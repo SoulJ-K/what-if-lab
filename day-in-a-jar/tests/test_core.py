@@ -19,11 +19,13 @@ from app.models import (
     AppState,
     FireflyConfig,
     JarLayout,
+    active_entries,
     allowed_date_bounds,
     can_record_date,
     create_default_first_jar,
     create_jar,
     is_past_end_date,
+    sorted_entry_dates,
     status_label,
     total_days,
 )
@@ -208,10 +210,14 @@ class TestStorageAndIsolation(unittest.TestCase):
             self.assertFalse(ok_fail_del)
             self.assertEqual(len(jar.entries), 1)
 
-            # Successful delete persists
+            # Successful delete persists as a tombstone (hidden from active views)
             ok_del, _ = delete_entry_atomic(store, state, jar.id, "2026-12-16")
             self.assertTrue(ok_del)
-            self.assertEqual(len(jar.entries), 0)
+            self.assertEqual(len(active_entries(jar)), 0)
+            self.assertIn("2026-12-16", jar.entries)
+            self.assertTrue(jar.entries["2026-12-16"].is_deleted)
+            self.assertEqual(status_label(jar), "CRM 과정 · 0 / 108")
+            self.assertEqual(sorted_entry_dates(jar), [])
 
     def test_test_mode_strictly_isolated_from_prod(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

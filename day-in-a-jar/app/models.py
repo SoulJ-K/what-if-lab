@@ -8,14 +8,33 @@ from typing import Any, Optional
 import uuid
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 VALID_JAR_STATUSES = ("active", "archived")
 VALID_GLASS_TONES = ("clear", "smoked")
 
 
 def utc_now_iso() -> str:
-    """Return current UTC timestamp in ISO-8601 format."""
+    """Return current UTC timestamp in ISO-8601 format (YYYY-MM-DDTHH:MM:SSZ)."""
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def normalize_iso_utc(value: Optional[str]) -> Optional[str]:
+    """Normalize ISO-8601 timestamp string to YYYY-MM-DDTHH:MM:SSZ (no milliseconds)."""
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s:
+        return None
+    try:
+        iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    except ValueError:
+        return s
 
 
 def parse_date(date_str: str) -> date:
@@ -163,34 +182,50 @@ class FireflyState:
 
 @dataclass
 class Entry:
-    """Single day's memo linked 1:1 with a firefly."""
+    """Single day's memo linked 1:1 with a firefly (supports deleted_at tombstone for sync)."""
 
     date: str
     text: str
     created_at: str
     updated_at: str
     firefly: FireflyState
+    deleted_at: Optional[str] = None
 
     def __post_init__(self) -> None:
         parse_date(self.date)
+        self.created_at = normalize_iso_utc(self.created_at) or utc_now_iso()
+        self.updated_at = normalize_iso_utc(self.updated_at) or self.created_at
+        self.deleted_at = normalize_iso_utc(self.deleted_at) if self.deleted_at else None
+
+    @property
+    def is_deleted(self) -> bool:
+        return bool(self.deleted_at)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "date": self.date,
             "text": self.text,
             "createdAt": self.created_at,
             "updatedAt": self.updated_at,
             "firefly": self.firefly.to_dict(),
         }
+        if self.deleted_at:
+            payload["deletedAt"] = self.deleted_at
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Entry":
+        now = utc_now_iso()
+        created = normalize_iso_utc(data.get("createdAt")) or now
+        updated = normalize_iso_utc(data.get("updatedAt")) or created
+        deleted = normalize_iso_utc(data.get("deletedAt")) if data.get("deletedAt") else None
         return cls(
             date=str(data["date"]),
             text=str(data.get("text", "")),
-            created_at=str(data.get("createdAt", utc_now_iso())),
-            updated_at=str(data.get("updatedAt", utc_now_iso())),
+            created_at=created,
+            updated_at=updated,
             firefly=FireflyState.from_dict(data.get("firefly", {})),
+            deleted_at=deleted,
         )
 
 
@@ -242,6 +277,8 @@ class Jar:
     entries: dict[str, Entry] = field(default_factory=dict)
     created_at: str = field(default_factory=utc_now_iso)
     archived_at: Optional[str] = None
+    updated_at: Optional[str] = None
+    deleted_at: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.name = self.name.strip() or "이름 없는 병"
@@ -254,9 +291,18 @@ class Jar:
             self.status = "active"
         if self.glass_tone not in VALID_GLASS_TONES:
             self.glass_tone = "clear"
+        self.created_at = normalize_iso_utc(self.created_at) or utc_now_iso()
+        self.archived_at = normalize_iso_utc(self.archived_at) if self.archived_at else None
+        self.deleted_at = normalize_iso_utc(self.deleted_at) if self.deleted_at else None
+        norm_updated = normalize_iso_utc(self.updated_at) if self.updated_at else None
+        self.updated_at = norm_updated or max(self.deleted_at or "", self.archived_at or "", self.created_at)
+
+    @property
+    def is_deleted(self) -> bool:
+        return bool(self.deleted_at)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "id": self.id,
             "name": self.name,
             "startDate": self.start_date,
@@ -269,7 +315,11 @@ class Jar:
             "entries": {k: v.to_dict() for k, v in sorted(self.entries.items())},
             "createdAt": self.created_at,
             "archivedAt": self.archived_at,
+            "updatedAt": self.updated_at,
         }
+        if self.deleted_at:
+            payload["deletedAt"] = self.deleted_at
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Jar":
@@ -282,6 +332,15 @@ class Jar:
                     entry_copy.setdefault("date", date_key)
                     entry = Entry.from_dict(entry_copy)
                     entries[entry.date] = entry
+        created = normalize_iso_utc(data.get("createdAt")) or utc_now_iso()
+        archived = normalize_iso_utc(data.get("archivedAt")) if data.get("archivedAt") else None
+        deleted = normalize_iso_utc(data.get("deletedAt")) if data.get("deletedAt") else None
+        # Legacy migration: derive updatedAt from deletedAt/archivedAt/createdAt when absent
+        updated = (
+            normalize_iso_utc(data.get("updatedAt"))
+            if data.get("updatedAt")
+            else max(deleted or "", archived or "", created)
+        )
         return cls(
             id=str(data.get("id") or f"jar_{uuid.uuid4().hex[:10]}"),
             name=str(data.get("name", "이름 없는 병")),
@@ -293,8 +352,10 @@ class Jar:
             skin_id=str(data.get("skinId", "default")),
             layout=JarLayout.from_dict(data.get("layout")),
             entries=entries,
-            created_at=str(data.get("createdAt", utc_now_iso())),
-            archived_at=data.get("archivedAt"),
+            created_at=created,
+            archived_at=archived,
+            updated_at=updated,
+            deleted_at=deleted,
         )
 
 
@@ -309,7 +370,7 @@ class AppState:
 
     def get_jar(self, jar_id: str) -> Optional[Jar]:
         for jar in self.jars:
-            if jar.id == jar_id:
+            if jar.id == jar_id and not jar.is_deleted:
                 return jar
         return None
 
@@ -332,8 +393,9 @@ class AppState:
         show_icon = bool(settings.get("showMenubarIcon", True)) if isinstance(settings, dict) else True
         raw_jars = data.get("jars", []) if isinstance(data, dict) else []
         jars = [Jar.from_dict(item) for item in raw_jars if isinstance(item, dict)]
+        raw_version = int(data.get("schemaVersion", 1)) if isinstance(data, dict) else SCHEMA_VERSION
         return cls(
-            schema_version=int(data.get("schemaVersion", SCHEMA_VERSION)),
+            schema_version=max(raw_version, SCHEMA_VERSION),
             firefly_config=firefly_cfg,
             jars=jars,
             show_menubar_icon=show_icon,
@@ -394,9 +456,22 @@ def total_days(jar: Jar) -> Optional[int]:
     return (end - start).days + 1
 
 
+def active_entries(jar: Jar) -> dict[str, Entry]:
+    """Return only non-deleted (visible) entries for a jar."""
+    return {k: v for k, v in jar.entries.items() if not v.is_deleted}
+
+
+def get_active_entry(jar: Jar, date_str: str) -> Optional[Entry]:
+    """Return active (non-deleted) entry for date_str, or None."""
+    entry = jar.entries.get(date_str)
+    if entry is None or entry.is_deleted:
+        return None
+    return entry
+
+
 def status_label(jar: Jar) -> str:
     """Return status pill string: 'CRM 과정 · 2 / 108' or '이름 · N일'."""
-    count = len(jar.entries)
+    count = len(active_entries(jar))
     total = total_days(jar)
     if total is None:
         return f"{jar.name} · {count}일"
@@ -453,5 +528,5 @@ def can_record_date(jar: Jar, target_date: str, today: Optional[str] = None) -> 
 
 
 def sorted_entry_dates(jar: Jar) -> list[str]:
-    """Return chronological list of recorded entry dates for a jar."""
-    return sorted(jar.entries.keys())
+    """Return chronological list of active (non-deleted) recorded entry dates for a jar."""
+    return sorted(active_entries(jar).keys())

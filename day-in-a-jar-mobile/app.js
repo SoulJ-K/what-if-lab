@@ -59,7 +59,74 @@
   }
 
   function utcNowIso() {
-    return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+    return new Date().toISOString().replace(/\.\d+Z$/, "Z");
+  }
+
+  function normalizeIsoUtc(value) {
+    if (typeof value !== "string") return "";
+    const s = value.trim();
+    if (!s) return "";
+    const d = new Date(s);
+    if (Number.isNaN(d.getTime())) return s;
+    return d.toISOString().replace(/\.\d+Z$/, "Z");
+  }
+
+  const SCHEMA_VERSION = 2;
+
+  function isDeletedJar(jar) {
+    return Boolean(jar && jar.deletedAt);
+  }
+
+  function isDeletedEntry(entry) {
+    return Boolean(entry && entry.deletedAt);
+  }
+
+  function getActiveEntry(jar, iso) {
+    const e = jar && jar.entries ? jar.entries[iso] : null;
+    return e && !isDeletedEntry(e) ? e : null;
+  }
+
+  function activeEntriesList(jar) {
+    const out = [];
+    for (const [d, e] of Object.entries((jar && jar.entries) || {})) {
+      if (!isDeletedEntry(e)) out.push([d, e]);
+    }
+    return out;
+  }
+
+  function migrateState(parsed) {
+    const now = utcNowIso();
+    const out = parsed && typeof parsed === "object" ? parsed : {};
+    const rawVer = Number(out.schemaVersion || 1);
+    out.schemaVersion = Math.max(Number.isFinite(rawVer) ? rawVer : 1, SCHEMA_VERSION);
+    if (!out.settings || !out.settings.firefly) {
+      out.settings = { ...(out.settings || {}), firefly: defaultFireflyConfig() };
+    }
+    if (!Array.isArray(out.jars)) out.jars = [];
+    for (const jar of out.jars) {
+      jar.createdAt = normalizeIsoUtc(jar.createdAt) || now;
+      jar.archivedAt = jar.archivedAt ? normalizeIsoUtc(jar.archivedAt) : null;
+      if (jar.deletedAt) {
+        jar.deletedAt = normalizeIsoUtc(jar.deletedAt);
+      } else {
+        delete jar.deletedAt;
+      }
+      const latest = [jar.deletedAt || "", jar.archivedAt || "", jar.createdAt || ""].sort().pop();
+      jar.updatedAt = jar.updatedAt ? normalizeIsoUtc(jar.updatedAt) : latest;
+      if (!jar.entries || typeof jar.entries !== "object") jar.entries = {};
+      for (const [d, entry] of Object.entries(jar.entries)) {
+        if (!entry || typeof entry !== "object") continue;
+        entry.date = entry.date || d;
+        entry.createdAt = normalizeIsoUtc(entry.createdAt) || now;
+        entry.updatedAt = normalizeIsoUtc(entry.updatedAt) || entry.createdAt;
+        if (entry.deletedAt) {
+          entry.deletedAt = normalizeIsoUtc(entry.deletedAt);
+        } else {
+          delete entry.deletedAt;
+        }
+      }
+    }
+    return out;
   }
 
   function parseDate(iso) {
@@ -98,7 +165,7 @@
   }
 
   function statusLabel(jar) {
-    const count = Object.keys(jar.entries || {}).length;
+    const count = activeEntriesList(jar).length;
     const total = totalDays(jar);
     return total !== null ? `${jar.name} · ${count} / ${total}` : `${jar.name} · ${count}일`;
   }
@@ -113,7 +180,7 @@
   }
 
   function sortedEntryDates(jar) {
-    return Object.keys(jar.entries || {}).sort();
+    return activeEntriesList(jar).map(([d]) => d).sort();
   }
 
   function pointInPolygon(x, y, poly) {
@@ -210,8 +277,9 @@
   }
 
   function defaultAppState() {
+    const now = utcNowIso();
     return {
-      schemaVersion: 1,
+      schemaVersion: SCHEMA_VERSION,
       settings: { firefly: defaultFireflyConfig() },
       jars: [
         {
@@ -225,8 +293,9 @@
           skinId: "default",
           layout: { x: 120.0, y: 120.0, scale: 1.0, displayId: "main" },
           entries: {},
-          createdAt: utcNowIso(),
+          createdAt: now,
           archivedAt: null,
+          updatedAt: now,
         },
       ],
     };
@@ -242,10 +311,7 @@
       }
       const parsed = JSON.parse(raw);
       if (!parsed || !Array.isArray(parsed.jars)) throw new Error("invalid");
-      if (!parsed.settings || !parsed.settings.firefly) {
-        parsed.settings = { firefly: defaultFireflyConfig() };
-      }
-      return parsed;
+      return migrateState(parsed);
     } catch {
       const seeded = defaultAppState();
       saveStore(seeded);
@@ -289,16 +355,36 @@
     localStorage.setItem(UI_PREF_KEY, JSON.stringify(prefs));
   }
 
-  // Deterministic per-jar & per-date last-write-wins merge (preserves Mac layout!)
+  function entryTimestamp(entry) {
+    return (
+      normalizeIsoUtc(entry.updatedAt) ||
+      normalizeIsoUtc(entry.deletedAt) ||
+      normalizeIsoUtc(entry.createdAt) ||
+      ""
+    );
+  }
+
+  function jarMetaTimestamp(jar) {
+    const u = normalizeIsoUtc(jar.updatedAt);
+    if (u) return u;
+    const d = normalizeIsoUtc(jar.deletedAt);
+    const a = normalizeIsoUtc(jar.archivedAt);
+    const c = normalizeIsoUtc(jar.createdAt);
+    return [d, a, c].sort().pop();
+  }
+
+  // Deterministic per-jar & per-date last-write-wins merge with tombstones (preserves Mac layout!)
   function mergeAppStates(local, remote) {
-    const localMap = new Map((local.jars || []).map((j) => [j.id, j]));
-    const remoteMap = new Map((remote.jars || []).map((j) => [j.id, j]));
+    const normLocal = migrateState(structuredClone(local));
+    const normRemote = migrateState(structuredClone(remote));
+    const localMap = new Map((normLocal.jars || []).map((j) => [j.id, j]));
+    const remoteMap = new Map((normRemote.jars || []).map((j) => [j.id, j]));
     const seen = new Set();
     const mergedJars = [];
 
     const orderedIds = [
-      ...(local.jars || []).map((j) => j.id),
-      ...(remote.jars || []).map((j) => j.id),
+      ...(normLocal.jars || []).map((j) => j.id),
+      ...(normRemote.jars || []).map((j) => j.id),
     ];
 
     for (const id of orderedIds) {
@@ -311,11 +397,10 @@
       } else if (!lj && rj) {
         mergedJars.push(structuredClone(rj));
       } else if (lj && rj) {
-        const lTime = lj.archivedAt || lj.createdAt || "";
-        const rTime = rj.archivedAt || rj.createdAt || "";
-        const base = rTime > lTime ? structuredClone(rj) : structuredClone(lj);
-        // Always preserve existing desktop layout (x, y, scale, displayId) from remote/local
-        base.layout = lj.layout || rj.layout || { x: 120.0, y: 120.0, scale: 1.0, displayId: "main" };
+        const lTime = jarMetaTimestamp(lj);
+        const rTime = jarMetaTimestamp(rj);
+        const useRemoteMeta = rTime > lTime;
+        const metaSrc = useRemoteMeta ? rj : lj;
 
         const mergedEntries = {};
         const dates = new Set([
@@ -328,21 +413,61 @@
           if (le && !re) mergedEntries[d] = structuredClone(le);
           else if (!le && re) mergedEntries[d] = structuredClone(re);
           else if (le && re) {
-            const lu = le.updatedAt || le.createdAt || "";
-            const ru = re.updatedAt || re.createdAt || "";
-            mergedEntries[d] = ru > lu ? structuredClone(re) : structuredClone(le);
+            if (entryTimestamp(re) > entryTimestamp(le)) {
+              const winner = structuredClone(re);
+              // Keep local firefly anchor when both sides are live entries
+              if (!isDeletedEntry(winner) && !isDeletedEntry(le) && le.firefly) {
+                winner.firefly = structuredClone(le.firefly);
+              }
+              mergedEntries[d] = winner;
+            } else {
+              mergedEntries[d] = structuredClone(le);
+            }
           }
         }
-        base.entries = mergedEntries;
-        mergedJars.push(base);
+
+        const mergedStatus = metaSrc.status;
+        const mergedDeletedAt = metaSrc.deletedAt || null;
+        const mergedVisible =
+          mergedDeletedAt || mergedStatus === "archived"
+            ? false
+            : lj.status === "archived" && mergedStatus === "active"
+              ? true
+              : Boolean(lj.isVisible);
+        const mergedUpdatedAt = (rTime > lTime ? rTime : lTime) || utcNowIso();
+        const createdAt =
+          lj.createdAt && rj.createdAt
+            ? lj.createdAt < rj.createdAt
+              ? lj.createdAt
+              : rj.createdAt
+            : lj.createdAt || rj.createdAt;
+
+        const mergedJar = {
+          id: lj.id,
+          name: metaSrc.name,
+          startDate: metaSrc.startDate,
+          endDate: metaSrc.endDate,
+          status: mergedStatus,
+          isVisible: mergedVisible,
+          glassTone: metaSrc.glassTone,
+          skinId: lj.skinId || rj.skinId || "default",
+          layout: lj.layout || rj.layout || { x: 120.0, y: 120.0, scale: 1.0, displayId: "main" },
+          entries: mergedEntries,
+          createdAt,
+          archivedAt: metaSrc.archivedAt || null,
+          updatedAt: mergedUpdatedAt,
+        };
+        if (mergedDeletedAt) mergedJar.deletedAt = mergedDeletedAt;
+        mergedJars.push(mergedJar);
       }
     }
 
     return {
-      schemaVersion: 1,
+      schemaVersion: Math.max(normLocal.schemaVersion, normRemote.schemaVersion, SCHEMA_VERSION),
       settings: {
-        firefly: (local.settings && local.settings.firefly) ||
-          (remote.settings && remote.settings.firefly) ||
+        firefly:
+          (normLocal.settings && normLocal.settings.firefly) ||
+          (normRemote.settings && normRemote.settings.firefly) ||
           defaultFireflyConfig(),
       },
       jars: mergedJars,
@@ -434,7 +559,10 @@
   let appState = loadStore();
   let syncCfg = loadSyncConfig();
   let prefs = loadPrefs();
-  let activeJarId = prefs.activeJarId || (appState.jars.find((j) => j.status === "active") || appState.jars[0])?.id;
+  let activeJarId =
+    prefs.activeJarId ||
+    (appState.jars.find((j) => !isDeletedJar(j) && j.status === "active") ||
+      appState.jars.find((j) => !isDeletedJar(j)))?.id;
 
   const sprites = {};
   const SPRITE_FILES = {
@@ -451,9 +579,9 @@
   }
 
   function getActiveJar() {
-    let jar = appState.jars.find((j) => j.id === activeJarId && j.status === "active");
+    let jar = appState.jars.find((j) => !isDeletedJar(j) && j.id === activeJarId && j.status === "active");
     if (!jar) {
-      jar = appState.jars.find((j) => j.status === "active");
+      jar = appState.jars.find((j) => !isDeletedJar(j) && j.status === "active");
       if (jar) {
         activeJarId = jar.id;
         prefs.activeJarId = jar.id;
@@ -708,7 +836,7 @@
     }
 
     const rs = releaseSession && releaseSession.jarId === jar.id ? releaseSession : null;
-    for (const [dateKey, entry] of Object.entries(jar.entries || {})) {
+    for (const [dateKey, entry] of activeEntriesList(jar)) {
       const f = entry.firefly;
       const isToday = dateKey === today;
       let u = f.u;
@@ -1090,7 +1218,7 @@
       const allowed = iso >= minD && iso <= maxD;
       btn.disabled = !allowed;
       if (iso === memoTargetDate) btn.classList.add("selected");
-      if (jar.entries && jar.entries[iso]) btn.classList.add("has-entry");
+      if (getActiveEntry(jar, iso)) btn.classList.add("has-entry");
       btn.addEventListener("click", () => {
         loadMemoDate(jar, iso);
         miniCal.classList.add("hidden");
@@ -1106,7 +1234,7 @@
     calYear = dObj.getFullYear();
     calMonth = dObj.getMonth();
     memoDateChip.textContent = `${formatKoreanDate(iso, memoLockedToday)} ▾`;
-    const existing = jar.entries && jar.entries[iso];
+    const existing = getActiveEntry(jar, iso);
     if (existing) {
       memoTextarea.value = existing.text || "";
       memoModeBadge.textContent = "수정 모드";
@@ -1140,7 +1268,7 @@
       const low = parseDate(minD);
       while (cur >= low) {
         const iso = formatDate(cur);
-        if (!jar.entries[iso]) {
+        if (!getActiveEntry(jar, iso)) {
           initialDate = iso;
           break;
         }
@@ -1195,9 +1323,10 @@
     }
 
     const now = utcNowIso();
-    const isNew = !jar.entries[memoTargetDate];
+    const existingEntry = getActiveEntry(jar, memoTargetDate);
+    const isNew = !existingEntry;
     if (isNew) {
-      const existingPts = Object.values(jar.entries).map((e) => [e.firefly.u, e.firefly.v]);
+      const existingPts = activeEntriesList(jar).map(([, e]) => [e.firefly.u, e.firefly.v]);
       const [u, v] = pickBestCandidateSpot(existingPts);
       jar.entries[memoTargetDate] = {
         date: memoTargetDate,
@@ -1206,9 +1335,9 @@
         updatedAt: now,
         firefly: makeFireflyState(u, v, memoTargetDate === memoLockedToday),
       };
-      // Gently reposition existing fireflies to fresh organic spots
+      // Gently reposition existing active fireflies to fresh organic spots
       const freshPts = [[u, v]];
-      for (const [d, entry] of Object.entries(jar.entries)) {
+      for (const [d, entry] of activeEntriesList(jar)) {
         if (d === memoTargetDate) continue;
         const [nu, nv] = pickBestCandidateSpot(freshPts);
         entry.firefly.u = Number(nu.toFixed(5));
@@ -1219,8 +1348,9 @@
       }
       condenseAnim = { elapsed: 0, duration: 0.42 };
     } else {
-      jar.entries[memoTargetDate].text = text;
-      jar.entries[memoTargetDate].updatedAt = now;
+      existingEntry.text = text;
+      existingEntry.updatedAt = now;
+      delete existingEntry.deletedAt;
     }
 
     saveStore(appState);
@@ -1247,7 +1377,8 @@
     detailPrev.disabled = idx <= 0;
     detailNext.disabled = idx < 0 || idx >= dates.length - 1;
     detailDateLabel.textContent = formatKoreanDate(iso, todayStr());
-    detailTextarea.value = jar.entries[iso] ? jar.entries[iso].text : "";
+    const active = getActiveEntry(jar, iso);
+    detailTextarea.value = active ? active.text : "";
     detailError.classList.add("hidden");
   }
 
@@ -1276,15 +1407,17 @@
 
   document.getElementById("detail-save").addEventListener("click", () => {
     const jar = getActiveJar();
-    if (!jar || !detailDate || !jar.entries[detailDate]) return;
+    const entry = jar && detailDate ? getActiveEntry(jar, detailDate) : null;
+    if (!jar || !entry) return;
     const text = detailTextarea.value.trim();
     if (!text) {
       detailError.textContent = "내용을 한 줄 이상 입력해 주세요.";
       detailError.classList.remove("hidden");
       return;
     }
-    jar.entries[detailDate].text = text;
-    jar.entries[detailDate].updatedAt = utcNowIso();
+    entry.text = text;
+    entry.updatedAt = utcNowIso();
+    delete entry.deletedAt;
     saveStore(appState);
     closeAllSheets();
     showToast("기록을 저장했어요");
@@ -1293,9 +1426,13 @@
 
   document.getElementById("detail-delete").addEventListener("click", () => {
     const jar = getActiveJar();
-    if (!jar || !detailDate || !jar.entries[detailDate]) return;
+    const entry = jar && detailDate ? getActiveEntry(jar, detailDate) : null;
+    if (!jar || !entry) return;
     if (!window.confirm(`${detailDate} 기록과 반딧불이를 삭제할까요?`)) return;
-    delete jar.entries[detailDate];
+    const now = utcNowIso();
+    entry.text = "";
+    entry.deletedAt = now;
+    entry.updatedAt = now;
     saveStore(appState);
     closeAllSheets();
     showToast("기록을 삭제했어요");
@@ -1319,8 +1456,8 @@
   let editingJarId = null;
 
   function renderJarsSheet() {
-    const activeJars = appState.jars.filter((j) => j.status === "active");
-    const archivedJars = appState.jars.filter((j) => j.status === "archived");
+    const activeJars = appState.jars.filter((j) => !isDeletedJar(j) && j.status === "active");
+    const archivedJars = appState.jars.filter((j) => !isDeletedJar(j) && j.status === "archived");
 
     activeListEl.innerHTML = "";
     if (activeJars.length === 0) {
@@ -1360,9 +1497,11 @@
         archBtn.className = "icon-chip";
         archBtn.textContent = "보관";
         archBtn.addEventListener("click", () => {
+          const now = utcNowIso();
           jar.status = "archived";
           jar.isVisible = false;
-          jar.archivedAt = utcNowIso();
+          jar.archivedAt = now;
+          jar.updatedAt = now;
           saveStore(appState);
           renderJarsSheet();
           maybeAutoSync();
@@ -1396,6 +1535,7 @@
         jar.status = "active";
         jar.isVisible = true;
         jar.archivedAt = null;
+        jar.updatedAt = utcNowIso();
         activeJarId = jar.id;
         prefs.activeJarId = jar.id;
         savePrefs(prefs);
@@ -1409,9 +1549,12 @@
       delBtn.className = "icon-chip";
       delBtn.textContent = "삭제";
       delBtn.addEventListener("click", () => {
-        const count = Object.keys(jar.entries || {}).length;
+        const count = activeEntriesList(jar).length;
         if (!window.confirm(`'${jar.name}' 병과 기록 ${count}개를 영구 삭제할까요?`)) return;
-        appState.jars = appState.jars.filter((j) => j.id !== jar.id);
+        const now = utcNowIso();
+        jar.deletedAt = now;
+        jar.updatedAt = now;
+        jar.isVisible = false;
         saveStore(appState);
         renderJarsSheet();
         maybeAutoSync();
@@ -1467,14 +1610,16 @@
     }
 
     if (editingJarId) {
-      const jar = appState.jars.find((j) => j.id === editingJarId);
+      const jar = appState.jars.find((j) => !isDeletedJar(j) && j.id === editingJarId);
       if (jar) {
         jar.name = name;
         jar.startDate = startDate;
         jar.endDate = endDate;
         jar.glassTone = glassTone;
+        jar.updatedAt = utcNowIso();
       }
     } else {
+      const now = utcNowIso();
       const created = {
         id: newJarId(),
         name,
@@ -1486,8 +1631,9 @@
         skinId: "default",
         layout: { x: 140.0, y: 140.0, scale: 1.0, displayId: "main" },
         entries: {},
-        createdAt: utcNowIso(),
+        createdAt: now,
         archivedAt: null,
+        updatedAt: now,
       };
       appState.jars.push(created);
       activeJarId = created.id;

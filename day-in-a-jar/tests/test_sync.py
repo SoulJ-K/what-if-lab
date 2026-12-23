@@ -13,15 +13,22 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app.models import (
+    SCHEMA_VERSION,
     AppState,
     Entry,
     FireflyConfig,
     FireflyState,
     Jar,
     JarLayout,
+    active_entries,
     create_default_first_jar,
     create_jar,
+    normalize_iso_utc,
+    sorted_entry_dates,
+    status_label,
 )
+from app.firefly_engine import FireflyEngine, delete_entry_atomic, upsert_entry_atomic
+from app.assets import load_skin
 from app.storage import StorageManager
 from app.sync import (
     GIST_FILENAME,
@@ -164,6 +171,256 @@ class TestMergeAppStates(unittest.TestCase):
         assert m_archived is not None
         self.assertEqual(m_archived.status, "archived")
         self.assertFalse(m_archived.is_visible)
+
+    def test_delete_tombstone_prevents_resurrection(self) -> None:
+        skin = load_skin("default")
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StorageManager(mode="prod", base_dir=Path(tmp))
+            local_state = store.load()
+            local_jar = local_state.jars[0]
+            local_jar.entries["2026-12-15"] = _make_entry(
+                "2026-12-15", "지울 기록", "2026-12-15T10:00:00Z"
+            )
+            store.save(local_state)
+
+            ok_del, err = delete_entry_atomic(store, local_state, local_jar.id, "2026-12-15")
+            self.assertTrue(ok_del, err)
+            tomb = local_jar.entries["2026-12-15"]
+            self.assertTrue(tomb.is_deleted)
+            tomb.deleted_at = "2026-12-16T12:00:00Z"
+            tomb.updated_at = "2026-12-16T12:00:00Z"
+
+            remote_state = AppState(jars=[create_default_first_jar()])
+            remote_state.jars[0].entries["2026-12-15"] = _make_entry(
+                "2026-12-15", "예전 기록 (부활하면 안됨)", "2026-12-15T10:00:00Z"
+            )
+
+            merged = merge_app_states(local_state, remote_state)
+            m_jar = merged.jars[0]
+            self.assertTrue(m_jar.entries["2026-12-15"].is_deleted)
+            self.assertEqual(len(active_entries(m_jar)), 0)
+            self.assertEqual(sorted_entry_dates(m_jar), [])
+            self.assertEqual(status_label(m_jar), "CRM 과정 · 0 / 108")
+            samples = FireflyEngine().step(
+                m_jar, 0.04, 1.0, "2026-12-16", merged.firefly_config, skin.interior_polygon, skin.moss_top_y
+            )
+            self.assertEqual(len(samples), 0)
+
+    def test_rewrite_after_delete_wins_merge(self) -> None:
+        skin = load_skin("default")
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StorageManager(mode="prod", base_dir=Path(tmp))
+            local_state = store.load()
+            local_jar = local_state.jars[0]
+            local_jar.entries["2026-12-15"] = Entry(
+                date="2026-12-15",
+                text="",
+                created_at="2026-12-15T09:00:00Z",
+                updated_at="2026-12-15T11:00:00Z",
+                deleted_at="2026-12-15T11:00:00Z",
+                firefly=FireflyState(u=0.45, v=0.60),
+            )
+            store.save(local_state)
+
+            ok, err, is_new = upsert_entry_atomic(
+                store,
+                local_state,
+                local_jar.id,
+                "2026-12-15",
+                "다시 쓴 기록",
+                skin.interior_polygon,
+                skin.moss_top_y,
+                today="2026-12-16",
+            )
+            self.assertTrue(ok, err)
+            self.assertTrue(is_new)
+            rewritten = local_jar.entries["2026-12-15"]
+            self.assertFalse(rewritten.is_deleted)
+            self.assertEqual(rewritten.text, "다시 쓴 기록")
+            rewritten.updated_at = "2026-12-16T09:00:00Z"
+
+            remote_state = AppState(jars=[create_default_first_jar()])
+            remote_state.jars[0].entries["2026-12-15"] = Entry(
+                date="2026-12-15",
+                text="",
+                created_at="2026-12-15T09:00:00Z",
+                updated_at="2026-12-15T11:00:00Z",
+                deleted_at="2026-12-15T11:00:00Z",
+                firefly=FireflyState(u=0.45, v=0.60),
+            )
+
+            merged = merge_app_states(local_state, remote_state)
+            m_entry = merged.jars[0].entries["2026-12-15"]
+            self.assertFalse(m_entry.is_deleted)
+            self.assertEqual(m_entry.text, "다시 쓴 기록")
+            self.assertEqual(len(active_entries(merged.jars[0])), 1)
+
+    def test_restore_archived_jar_survives_merge(self) -> None:
+        local_jar = Jar(
+            id="jar_1",
+            name="테스트 병",
+            start_date="2026-12-01",
+            end_date="2026-12-31",
+            status="active",
+            is_visible=True,
+            archived_at=None,
+            created_at="2026-12-01T00:00:00Z",
+            updated_at="2026-12-10T12:00:00Z",
+        )
+        remote_jar = Jar(
+            id="jar_1",
+            name="테스트 병",
+            start_date="2026-12-01",
+            end_date="2026-12-31",
+            status="archived",
+            is_visible=False,
+            archived_at="2026-12-05T10:00:00Z",
+            created_at="2026-12-01T00:00:00Z",
+            updated_at="2026-12-05T10:00:00Z",
+        )
+        merged = merge_app_states(AppState(jars=[local_jar]), AppState(jars=[remote_jar]))
+        m_jar = merged.jars[0]
+        self.assertEqual(m_jar.status, "active")
+        self.assertTrue(m_jar.is_visible)
+        self.assertIsNone(m_jar.archived_at)
+        self.assertEqual(m_jar.updated_at, "2026-12-10T12:00:00Z")
+
+    def test_remote_restore_makes_local_archived_jar_visible(self) -> None:
+        local_jar = Jar(
+            id="jar_restore_remote",
+            name="테스트 병",
+            start_date="2026-12-01",
+            end_date="2026-12-31",
+            status="archived",
+            is_visible=False,
+            archived_at="2026-12-05T10:00:00Z",
+            created_at="2026-12-01T00:00:00Z",
+            updated_at="2026-12-05T10:00:00Z",
+        )
+        remote_jar = Jar(
+            id="jar_restore_remote",
+            name="테스트 병",
+            start_date="2026-12-01",
+            end_date="2026-12-31",
+            status="active",
+            is_visible=True,
+            archived_at=None,
+            created_at="2026-12-01T00:00:00Z",
+            updated_at="2026-12-11T09:30:00Z",
+        )
+        merged = merge_app_states(AppState(jars=[local_jar]), AppState(jars=[remote_jar]))
+        m_jar = merged.jars[0]
+        self.assertEqual(m_jar.status, "active")
+        self.assertTrue(m_jar.is_visible)
+        self.assertIsNone(m_jar.archived_at)
+        self.assertEqual(m_jar.updated_at, "2026-12-11T09:30:00Z")
+
+    def test_delete_jar_tombstone_prevents_resurrection(self) -> None:
+        local_jar = Jar(
+            id="jar_del_1",
+            name="지운 병",
+            start_date="2026-12-01",
+            end_date="2026-12-31",
+            status="active",
+            is_visible=False,
+            created_at="2026-12-01T00:00:00Z",
+            updated_at="2026-12-15T12:00:00Z",
+            deleted_at="2026-12-15T12:00:00Z",
+        )
+        remote_jar = Jar(
+            id="jar_del_1",
+            name="지운 병",
+            start_date="2026-12-01",
+            end_date="2026-12-31",
+            status="active",
+            is_visible=True,
+            created_at="2026-12-01T00:00:00Z",
+            updated_at="2026-12-10T08:00:00Z",
+        )
+        merged = merge_app_states(AppState(jars=[local_jar]), AppState(jars=[remote_jar]))
+        m_jar = merged.jars[0]
+        self.assertTrue(m_jar.is_deleted)
+        self.assertFalse(m_jar.is_visible)
+        self.assertEqual(m_jar.deleted_at, "2026-12-15T12:00:00Z")
+        self.assertIsNone(merged.get_jar("jar_del_1"))
+        # Also verify serialization round-trip preserves jar tombstone
+        reloaded = AppState.from_dict(merged.to_dict())
+        self.assertTrue(reloaded.jars[0].is_deleted)
+        self.assertIsNone(reloaded.get_jar("jar_del_1"))
+
+    def test_jar_rename_period_and_tone_propagate_preserving_layout(self) -> None:
+        local_jar = Jar(
+            id="jar_1",
+            name="원래 이름",
+            start_date="2026-12-01",
+            end_date="2026-12-31",
+            glass_tone="clear",
+            layout=JarLayout(x=500.0, y=300.0, scale=1.4, display_id="ext"),
+            created_at="2026-12-01T00:00:00Z",
+            updated_at="2026-12-02T00:00:00Z",
+        )
+        remote_jar = Jar(
+            id="jar_1",
+            name="바뀐 이름",
+            start_date="2026-12-01",
+            end_date="2027-01-31",
+            glass_tone="smoked",
+            layout=JarLayout(x=0.0, y=0.0, scale=1.0, display_id="mobile"),
+            created_at="2026-12-01T00:00:00Z",
+            updated_at="2026-12-09T15:30:00Z",
+        )
+        merged = merge_app_states(AppState(jars=[local_jar]), AppState(jars=[remote_jar]))
+        m_jar = merged.jars[0]
+        self.assertEqual(m_jar.name, "바뀐 이름")
+        self.assertEqual(m_jar.end_date, "2027-01-31")
+        self.assertEqual(m_jar.glass_tone, "smoked")
+        # Local desktop layout stays untouched
+        self.assertEqual(m_jar.layout.x, 500.0)
+        self.assertEqual(m_jar.layout.y, 300.0)
+        self.assertEqual(m_jar.layout.scale, 1.4)
+        self.assertEqual(m_jar.layout.display_id, "ext")
+
+    def test_legacy_v1_schema_migration_and_timestamp_normalization(self) -> None:
+        legacy_v1 = {
+            "schemaVersion": 1,
+            "settings": {"firefly": {"glowRadiusPt": 16.0}},
+            "jars": [
+                {
+                    "id": "jar_legacy",
+                    "name": "예전 병",
+                    "startDate": "2026-12-01",
+                    "endDate": "2026-12-31",
+                    "status": "archived",
+                    "isVisible": False,
+                    "glassTone": "clear",
+                    "skinId": "default",
+                    "layout": {"x": 10, "y": 20, "scale": 1.0, "displayId": "main"},
+                    "entries": {
+                        "2026-12-02": {
+                            "date": "2026-12-02",
+                            "text": "예전 메모",
+                            "createdAt": "2026-12-02T09:15:30.456Z",
+                            "updatedAt": "2026-12-02T10:20:40.789Z",
+                            "firefly": {"u": 0.4, "v": 0.6},
+                        }
+                    },
+                    "createdAt": "2026-12-01T00:00:00.123Z",
+                    "archivedAt": "2026-12-05T08:00:00.999Z",
+                }
+            ],
+        }
+        migrated = AppState.from_dict(legacy_v1)
+        self.assertEqual(migrated.schema_version, SCHEMA_VERSION)
+        self.assertEqual(SCHEMA_VERSION, 2)
+        m_jar = migrated.jars[0]
+        self.assertEqual(m_jar.created_at, "2026-12-01T00:00:00Z")
+        self.assertEqual(m_jar.archived_at, "2026-12-05T08:00:00Z")
+        self.assertEqual(m_jar.updated_at, "2026-12-05T08:00:00Z")
+        entry = m_jar.entries["2026-12-02"]
+        self.assertEqual(entry.created_at, "2026-12-02T09:15:30Z")
+        self.assertEqual(entry.updated_at, "2026-12-02T10:20:40Z")
+        self.assertFalse(entry.is_deleted)
+        self.assertEqual(normalize_iso_utc("2026-12-02T10:20:40.789+00:00"), "2026-12-02T10:20:40Z")
 
 
 class TestGitHubGistSyncMocked(unittest.TestCase):
