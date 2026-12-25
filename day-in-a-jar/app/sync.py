@@ -355,6 +355,31 @@ class GitHubGistSync:
             return (False, err or "원격 저장에 실패했어요.")
         return (True, None)
 
+    def sync_roundtrip(
+        self,
+        cfg: SyncConfig,
+        local_state: AppState,
+    ) -> tuple[bool, Optional[AppState], Optional[str]]:
+        """Background-safe sync: fetch -> merge with snapshot -> push merged.
+
+        Does NOT write to local StorageManager so disk writes stay strictly on the main thread.
+        """
+        if not cfg.is_configured():
+            return (False, None, "Gist ID와 GitHub 토큰을 먼저 설정해 주세요.")
+
+        ok_fetch, remote_state, fetch_err = self.fetch_remote_state(cfg)
+        if not ok_fetch or remote_state is None:
+            return (False, None, fetch_err)
+
+        merged = merge_app_states(local_state, remote_state)
+
+        ok_push, push_err = self.push_state(cfg, merged)
+        if not ok_push:
+            return (False, merged, push_err)
+
+        cfg.last_synced_at = utc_now_iso()
+        return (True, merged, None)
+
     def sync_now(
         self,
         cfg: SyncConfig,

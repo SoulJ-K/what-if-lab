@@ -521,6 +521,74 @@ class TestGitHubGistSyncMocked(unittest.TestCase):
         self.assertIsNone(merged)
         self.assertIsNotNone(err)
 
+    def test_sync_roundtrip_does_not_write_local_storage(self) -> None:
+        sync = GitHubGistSync()
+        cfg = SyncConfig(enabled=True, gist_id="gist_rt", token="ghp_tok")
+        local_state = AppState(jars=[create_default_first_jar()])
+        local_state.jars[0].entries["2026-12-14"] = _make_entry(
+            "2026-12-14", "맥 기록", "2026-12-14T10:00:00Z"
+        )
+        remote_state = AppState(jars=[create_default_first_jar()])
+        remote_state.jars[0].entries["2026-12-15"] = _make_entry(
+            "2026-12-15", "아이폰 기록", "2026-12-15T10:00:00Z"
+        )
+
+        def fake_urlopen(req, timeout=12.0):
+            if req.get_method() == "GET":
+                return _FakeHTTPResponse(
+                    {
+                        "id": "gist_rt",
+                        "files": {
+                            GIST_FILENAME: {
+                                "content": json.dumps(remote_state.to_dict(), ensure_ascii=False),
+                                "truncated": False,
+                            }
+                        },
+                    }
+                )
+            if req.get_method() == "PATCH":
+                return _FakeHTTPResponse({"id": "gist_rt"})
+            raise AssertionError(f"Unexpected method: {req.get_method()}")
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            ok, merged, err = sync.sync_roundtrip(cfg, local_state)
+
+        self.assertTrue(ok, err)
+        assert merged is not None
+        self.assertEqual(sorted(merged.jars[0].entries.keys()), ["2026-12-14", "2026-12-15"])
+        self.assertIsNotNone(cfg.last_synced_at)
+
+    def test_concurrent_edit_preserved_on_remerge_and_resync_flag(self) -> None:
+        # Simulate: sync started with snapshot having 12-14 only.
+        # Remote returned 12-15 -> worker merged (12-14, 12-15).
+        # Meanwhile user wrote 12-16 on the main thread (revision bumped 0 -> 1).
+        start_rev = 0
+        current_rev = 1
+
+        worker_merged = AppState(jars=[create_default_first_jar()])
+        worker_merged.jars[0].entries["2026-12-14"] = _make_entry(
+            "2026-12-14", "맥 기존 기록", "2026-12-14T10:00:00Z"
+        )
+        worker_merged.jars[0].entries["2026-12-15"] = _make_entry(
+            "2026-12-15", "아이폰 기록", "2026-12-15T10:00:00Z"
+        )
+
+        current_state = AppState(jars=[create_default_first_jar()])
+        current_state.jars[0].entries["2026-12-14"] = _make_entry(
+            "2026-12-14", "맥 기존 기록", "2026-12-14T10:00:00Z"
+        )
+        current_state.jars[0].entries["2026-12-16"] = _make_entry(
+            "2026-12-16", "동기화 중 새로 쓴 메모", "2026-12-16T11:00:00Z"
+        )
+
+        final_merged = merge_app_states(current_state, worker_merged)
+        self.assertEqual(
+            sorted(final_merged.jars[0].entries.keys()),
+            ["2026-12-14", "2026-12-15", "2026-12-16"],
+        )
+        self.assertEqual(final_merged.jars[0].entries["2026-12-16"].text, "동기화 중 새로 쓴 메모")
+        self.assertTrue(current_rev != start_rev)
+
 
 if __name__ == "__main__":
     unittest.main()

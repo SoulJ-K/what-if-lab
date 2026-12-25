@@ -64,6 +64,7 @@ from .models import (
     parse_date,
     sorted_entry_dates,
     status_label,
+    today_str,
 )
 
 
@@ -1095,3 +1096,210 @@ def show_jar_editor_dialog(
         "end_date": end_s,
         "glass_tone": tone,
     }
+
+
+class _FlippedListContentView(NSView):
+    def isFlipped(self):
+        return True
+
+
+class _EntryListDelegate(NSObject):
+    def initWithOwner_(self, owner):
+        self = objc.super(_EntryListDelegate, self).init()
+        if self is None:
+            return None
+        self.owner = owner
+        return self
+
+    def onClose_(self, sender):
+        if self.owner is not None:
+            self.owner.close()
+
+    def onSelectRow_(self, sender):
+        if self.owner is not None:
+            date_str = str(sender.representedObject() or "")
+            if date_str:
+                self.owner._select_date(date_str)
+
+    def controlTextDidChange_(self, notification):
+        if self.owner is not None:
+            self.owner._rebuild_rows()
+
+    def windowDidResignKey_(self, notification):
+        if self.owner is not None and not self.owner._closed:
+            self.owner.close()
+
+
+class EntryListPanel:
+    """Warm paper card listing all active entries for a jar (newest first, searchable)."""
+
+    CARD_W = 320.0
+    CARD_H = 380.0
+
+    def __init__(
+        self,
+        jar: Jar,
+        anchor_screen_pt: tuple[float, float],
+        on_select_date: Callable[[str], None],
+        on_close: Callable[[], None],
+    ) -> None:
+        self.jar = jar
+        self._on_select_date = on_select_date
+        self._on_close = on_close
+        self._closed = False
+        self.today = today_str()
+
+        x, y = _clamp_panel_origin(
+            anchor_screen_pt[0] - self.CARD_W * 0.5,
+            anchor_screen_pt[1] - self.CARD_H * 0.5,
+            self.CARD_W,
+            self.CARD_H,
+        )
+
+        self.panel = KeyablePanel.alloc().initWithContentRect_styleMask_backing_defer_(
+            NSMakeRect(x, y, self.CARD_W, self.CARD_H),
+            NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel,
+            NSBackingStoreBuffered,
+            False,
+        )
+        self.panel.setOpaque_(False)
+        self.panel.setBackgroundColor_(NSColor.clearColor())
+        self.panel.setHasShadow_(True)
+        self.panel.setLevel_(NSFloatingWindowLevel)
+        self.panel.setReleasedWhenClosed_(False)
+
+        self._delegate = _EntryListDelegate.alloc().initWithOwner_(self)
+        self.panel.setDelegate_(self._delegate)
+
+        self.card = PaperCardView.alloc().initWithFrame_radius_(
+            NSMakeRect(0, 0, self.CARD_W, self.CARD_H), 14.0
+        )
+        self.panel.setContentView_(self.card)
+
+        self._build_ui()
+        self._rebuild_rows()
+
+    def _build_ui(self) -> None:
+        pad = 14.0
+        w = self.CARD_W
+
+        # Header
+        count = len(active_entries(self.jar))
+        title = NSTextField.labelWithString_(f"📖 {self.jar.name} · 기록 {count}개")
+        title.setFrame_(NSMakeRect(pad, 12.0, w - pad * 2 - 44.0, 20.0))
+        title.setFont_(NSFont.boldSystemFontOfSize_(13.0))
+        title.setTextColor_(NSColor.colorWithCalibratedRed_green_blue_alpha_(0.22, 0.19, 0.15, 0.96))
+        self.card.addSubview_(title)
+
+        close_btn = NSButton.alloc().initWithFrame_(NSMakeRect(w - pad - 44.0, 9.0, 44.0, 24.0))
+        close_btn.setTitle_("닫기")
+        close_btn.setBordered_(False)
+        close_btn.setFont_(NSFont.systemFontOfSize_(11.5))
+        close_btn.setTarget_(self._delegate)
+        close_btn.setAction_("onClose:")
+        self.card.addSubview_(close_btn)
+
+        # Search bar
+        self.search_field = NSTextField.alloc().initWithFrame_(NSMakeRect(pad, 40.0, w - pad * 2, 24.0))
+        self.search_field.setPlaceholderString_("날짜 또는 내용으로 검색...")
+        self.search_field.setFont_(NSFont.systemFontOfSize_(12.0))
+        self.search_field.setDelegate_(self._delegate)
+        self.card.addSubview_(self.search_field)
+
+        # Scrollable list
+        scroll_y = 74.0
+        scroll_h = self.CARD_H - scroll_y - 12.0
+        self.scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(pad, scroll_y, w - pad * 2, scroll_h))
+        self.scroll.setHasVerticalScroller_(True)
+        self.scroll.setDrawsBackground_(False)
+        self.scroll.setBorderType_(0)
+
+        self.doc_view = _FlippedListContentView.alloc().initWithFrame_(NSMakeRect(0, 0, w - pad * 2, scroll_h))
+        self.scroll.setDocumentView_(self.doc_view)
+        self.card.addSubview_(self.scroll)
+
+    def _rebuild_rows(self) -> None:
+        for sub in list(self.doc_view.subviews()):
+            sub.removeFromSuperview()
+
+        query = str(self.search_field.stringValue()).strip().lower()
+        live = active_entries(self.jar)
+        dates_desc = sorted(live.keys(), reverse=True)
+
+        filtered: list[tuple[str, str]] = []
+        for d in dates_desc:
+            text = live[d].text
+            preview = " ".join(text.splitlines()).strip()
+            if query and (query not in d.lower() and query not in preview.lower()):
+                continue
+            filtered.append((d, preview))
+
+        inner_w = self.CARD_W - 28.0
+        if not filtered:
+            msg = "검색 결과가 없어요." if query else "아직 작성한 기록이 없어요."
+            empty_lbl = NSTextField.labelWithString_(msg)
+            empty_lbl.setFrame_(NSMakeRect(0.0, 28.0, inner_w, 22.0))
+            empty_lbl.setAlignment_(NSTextAlignmentCenter)
+            empty_lbl.setFont_(NSFont.systemFontOfSize_(12.0))
+            empty_lbl.setTextColor_(NSColor.colorWithCalibratedRed_green_blue_alpha_(0.42, 0.37, 0.30, 0.85))
+            self.doc_view.addSubview_(empty_lbl)
+            self.doc_view.setFrame_(NSMakeRect(0, 0, inner_w, 80.0))
+            return
+
+        row_h = 52.0
+        gap = 6.0
+        y = 2.0
+        for d, preview in filtered:
+            card_btn = NSButton.alloc().initWithFrame_(NSMakeRect(0.0, y, inner_w, row_h))
+            card_btn.setWantsLayer_(True)
+            card_btn.layer().setBackgroundColor_(
+                NSColor.colorWithCalibratedRed_green_blue_alpha_(1.0, 1.0, 1.0, 0.72).CGColor()
+            )
+            card_btn.layer().setCornerRadius_(9.0)
+            card_btn.layer().setBorderWidth_(0.5)
+            card_btn.layer().setBorderColor_(
+                NSColor.colorWithCalibratedRed_green_blue_alpha_(0.60, 0.52, 0.40, 0.25).CGColor()
+            )
+            card_btn.setBordered_(False)
+            card_btn.setTitle_("")
+            card_btn.setTarget_(self._delegate)
+            card_btn.setAction_("onSelectRow:")
+            card_btn.setRepresentedObject_(d)
+
+            d_lbl = NSTextField.labelWithString_(_format_korean_date(d, self.today))
+            d_lbl.setFrame_(NSMakeRect(10.0, 6.0, inner_w - 20.0, 16.0))
+            d_lbl.setFont_(NSFont.boldSystemFontOfSize_(11.0))
+            d_lbl.setTextColor_(NSColor.colorWithCalibratedRed_green_blue_alpha_(0.45, 0.34, 0.18, 0.95))
+            card_btn.addSubview_(d_lbl)
+
+            short_txt = preview if len(preview) <= 34 else preview[:33] + "…"
+            t_lbl = NSTextField.labelWithString_(short_txt)
+            t_lbl.setFrame_(NSMakeRect(10.0, 25.0, inner_w - 20.0, 18.0))
+            t_lbl.setFont_(NSFont.systemFontOfSize_(12.0))
+            t_lbl.setTextColor_(NSColor.colorWithCalibratedRed_green_blue_alpha_(0.22, 0.19, 0.16, 0.95))
+            card_btn.addSubview_(t_lbl)
+
+            self.doc_view.addSubview_(card_btn)
+            y += row_h + gap
+
+        self.doc_view.setFrame_(NSMakeRect(0, 0, inner_w, max(y + 4.0, self.scroll.frame().size.height)))
+
+    def _select_date(self, date_str: str) -> None:
+        if self._closed:
+            return
+        cb = self._on_select_date
+        self.close()
+        cb(date_str)
+
+    def show(self) -> None:
+        NSApp.activateIgnoringOtherApps_(True)
+        self.panel.makeKeyAndOrderFront_(None)
+        self.panel.makeFirstResponder_(self.search_field)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.panel.orderOut_(None)
+        self.panel.close()
+        self._on_close()

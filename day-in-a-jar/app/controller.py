@@ -69,6 +69,7 @@ from .assets import SkinAssetBundle, SkinManifest, load_skin
 from .firefly_engine import FireflyEngine, delete_entry_atomic, upsert_entry_atomic
 from .jar_window import JarWindowController
 from .memo_popover import (
+    EntryListPanel,
     FireflyDetailPanel,
     GlowSettingsPanel,
     MemoComposePanel,
@@ -87,13 +88,15 @@ from .models import (
     utc_now_iso,
 )
 from .storage import StorageManager, build_test_preset
-from .sync import GitHubGistSync, SyncConfig, load_sync_config, save_sync_config
+from .sync import GitHubGistSync, SyncConfig, load_sync_config, merge_app_states, save_sync_config
 
 
 ACTIVE_FPS = 24.0
 TIMER_TOLERANCE_ACTIVE = 0.012
 IDLE_ICON_FPS = 12.0
 TIMER_TOLERANCE_IDLE = 0.035
+AUTO_SYNC_INTERVAL_SEC = 300.0
+AUTO_SYNC_TOLERANCE_SEC = 30.0
 FPS = ACTIVE_FPS
 
 LAUNCH_AGENT_LABEL = "com.whatiflab.dayinajar.autostart"
@@ -237,6 +240,7 @@ class DayInAJarController(NSObject):
 
         self._memo_panel: Optional[MemoComposePanel] = None
         self._detail_panel: Optional[FireflyDetailPanel] = None
+        self._list_panel: Optional[EntryListPanel] = None
         self._status_pill: Optional[StatusPillPanel] = None
         self._status_pill_jar_id: Optional[str] = None
         self._glow_panel: Optional[GlowSettingsPanel] = None
@@ -258,6 +262,8 @@ class DayInAJarController(NSObject):
         self._sync_client: GitHubGistSync = GitHubGistSync()
         self._sync_in_flight: bool = False
         self._sync_last_error: Optional[str] = None
+        self._local_revision: int = 0
+        self._sync_poll_timer: Optional[NSTimer] = None
 
         self.engine = FireflyEngine(on_positions_changed=self._on_engine_positions_changed)
 
@@ -296,6 +302,9 @@ class DayInAJarController(NSObject):
         if self._detail_panel is not None:
             self._detail_panel.close()
             self._detail_panel = None
+        if self._list_panel is not None:
+            self._list_panel.close()
+            self._list_panel = None
         if self._status_pill is not None:
             self._status_pill.close()
             self._status_pill = None
@@ -369,7 +378,10 @@ class DayInAJarController(NSObject):
         return jw
 
     def _save_state(self) -> tuple[bool, Optional[str]]:
-        return self.storage.save(self.state)
+        ok, err = self.storage.save(self.state)
+        if ok and self._mode == "prod":
+            self._local_revision += 1
+        return (ok, err)
 
     def _on_engine_positions_changed(self, jar_id: str) -> None:
         # Debounce quiet wandering saves so disk isn't hit every second
@@ -430,7 +442,7 @@ class DayInAJarController(NSObject):
         def _on_local_event(event):
             # Esc (keyCode 53) collapses expanded jar when no text panel is open
             if event.type() == 10 and event.keyCode() == 53:  # NSKeyDown
-                if self._memo_panel is None and self._detail_panel is None:
+                if self._memo_panel is None and self._detail_panel is None and self._list_panel is None:
                     self._collapse_expanded_jar(instant=False)
                     return None
                 return event
@@ -460,6 +472,7 @@ class DayInAJarController(NSObject):
         if (
             self._memo_panel is not None
             or self._detail_panel is not None
+            or self._list_panel is not None
             or self._glow_panel is not None
             or self.engine.is_releasing(self._expanded_jar_id)
         ):
@@ -569,6 +582,8 @@ class DayInAJarController(NSObject):
             if not ok:
                 return (False, err)
 
+            if self._mode == "prod":
+                self._local_revision += 1
             if is_new:
                 # B1 step 2: condense memo into glowing orb -> fly into jar -> close cork
                 jw.view.triggerCondenseAnimation()
@@ -626,12 +641,16 @@ class DayInAJarController(NSObject):
                 reposition_existing=False,
             )
             if ok:
+                if self._mode == "prod":
+                    self._local_revision += 1
                 self._trigger_background_sync_if_enabled()
             return (ok, err)
 
         def _on_delete(d_str: str) -> tuple[bool, Optional[str]]:
             ok, err = delete_entry_atomic(self.storage, self.state, jar.id, d_str, engine=self.engine)
             if ok:
+                if self._mode == "prod":
+                    self._local_revision += 1
                 self._rebuild_status_menu()
                 self._trigger_background_sync_if_enabled()
             return (ok, err)
@@ -692,18 +711,32 @@ class DayInAJarController(NSObject):
         menu.addItem_(hdr)
         menu.addItem_(NSMenuItem.separatorItem())
 
-        # Quick write memo & cork release
+        # Top 4 quick actions (approved layout)
         item_memo = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("✍️ 메모 쓰기...", "ctxOpenMemo:", "")
         item_memo.setTarget_(self)
         item_memo.setRepresentedObject_(jar.id)
         menu.addItem_(item_memo)
+
+        item_list = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("📖 기록 목록 보기...", "ctxOpenEntryList:", "")
+        item_list.setTarget_(self)
+        item_list.setRepresentedObject_(jar.id)
+        menu.addItem_(item_list)
+
+        new_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("➕ 새 유리병 만들기...", "menuNewJar:", "")
+        new_item.setTarget_(self)
+        menu.addItem_(new_item)
 
         item_release = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("✨ 코르크 열기 (반딧불이 날리기)", "ctxReleaseFireflies:", "")
         item_release.setTarget_(self)
         item_release.setRepresentedObject_(jar.id)
         menu.addItem_(item_release)
 
-        # A3: Glass tone toggle
+        menu.addItem_(NSMenuItem.separatorItem())
+
+        # Submenu 1: 이 병 설정
+        jar_cfg_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("🫙 이 병 설정", None, "")
+        jar_cfg_menu = NSMenu.alloc().init()
+
         tone_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("유리 톤", None, "")
         tone_menu = NSMenu.alloc().init()
         for label, tone_val in [("투명 유리 (Clear)", "clear"), ("은은한 스모크 (Smoked)", "smoked")]:
@@ -713,10 +746,9 @@ class DayInAJarController(NSObject):
             ti.setState_(1 if jar.glass_tone == tone_val else 0)
             tone_menu.addItem_(ti)
         tone_item.setSubmenu_(tone_menu)
-        menu.addItem_(tone_item)
+        jar_cfg_menu.addItem_(tone_item)
 
-        # Resize presets
-        size_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("크기 조절 (Option+스크롤 가능)", None, "")
+        size_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("크기 조절", None, "")
         size_menu = NSMenu.alloc().init()
         for label, sc in SCALE_PRESETS:
             si = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(label, "ctxSetScale:", "")
@@ -725,57 +757,61 @@ class DayInAJarController(NSObject):
             si.setState_(1 if abs(jar.layout.scale - sc) < 0.04 else 0)
             size_menu.addItem_(si)
         size_item.setSubmenu_(size_menu)
-        menu.addItem_(size_item)
-
-        top_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("📌 항상 위에 표시", "menuToggleAlwaysOnTop:", "")
-        top_item.setTarget_(self)
-        top_item.setState_(1 if self._always_on_top else 0)
-        menu.addItem_(top_item)
-
-        menu.addItem_(NSMenuItem.separatorItem())
+        jar_cfg_menu.addItem_(size_item)
 
         item_edit = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("✏️ 병 이름 · 기간 수정...", "ctxEditJar:", "")
         item_edit.setTarget_(self)
         item_edit.setRepresentedObject_(jar.id)
-        menu.addItem_(item_edit)
+        jar_cfg_menu.addItem_(item_edit)
 
         item_hide = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("👁️ 이 병 숨기기", "ctxHideJar:", "")
         item_hide.setTarget_(self)
         item_hide.setRepresentedObject_(jar.id)
-        menu.addItem_(item_hide)
+        jar_cfg_menu.addItem_(item_hide)
 
         item_archive = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("📦 병 보관하기", "ctxArchiveJar:", "")
         item_archive.setTarget_(self)
         item_archive.setRepresentedObject_(jar.id)
-        menu.addItem_(item_archive)
+        jar_cfg_menu.addItem_(item_archive)
 
-        menu.addItem_(NSMenuItem.separatorItem())
+        jar_cfg_menu.addItem_(NSMenuItem.separatorItem())
 
         item_del = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("🗑️ 병 영구 삭제...", "ctxDeleteJar:", "")
         item_del.setTarget_(self)
         item_del.setRepresentedObject_(jar.id)
-        menu.addItem_(item_del)
+        jar_cfg_menu.addItem_(item_del)
 
-        menu.addItem_(NSMenuItem.separatorItem())
+        jar_cfg_root.setSubmenu_(jar_cfg_menu)
+        menu.addItem_(jar_cfg_root)
 
-        new_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("➕ 새 유리병 만들기...", "menuNewJar:", "")
-        new_item.setTarget_(self)
-        menu.addItem_(new_item)
+        # Submenu 2: 앱 설정
+        app_cfg_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("⚙️ 앱 설정", None, "")
+        app_cfg_menu = NSMenu.alloc().init()
 
         glow_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("✨ 반딧불이 밝기 · 글로우 조절...", "menuOpenGlowSettings:", "")
         glow_item.setTarget_(self)
-        menu.addItem_(glow_item)
+        app_cfg_menu.addItem_(glow_item)
 
         icon_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "📌 상단 메뉴바 아이콘 표시", "menuToggleMenubarIcon:", ""
         )
         icon_item.setTarget_(self)
         icon_item.setState_(1 if self.state.show_menubar_icon else 0)
-        menu.addItem_(icon_item)
+        app_cfg_menu.addItem_(icon_item)
 
         test_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("🧪 개발자 테스트 모드", None, "")
         test_root.setSubmenu_(self._build_test_mode_submenu())
-        menu.addItem_(test_root)
+        app_cfg_menu.addItem_(test_root)
+
+        if self._mode == "prod":
+            sync_title = "🔄 동기화 중..." if self._sync_in_flight else "🔄 지금 동기화"
+            sync_now_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(sync_title, "menuSyncNow:", "")
+            sync_now_item.setTarget_(self)
+            sync_now_item.setEnabled_(self._sync_config.is_configured() and not self._sync_in_flight)
+            app_cfg_menu.addItem_(sync_now_item)
+
+        app_cfg_root.setSubmenu_(app_cfg_menu)
+        menu.addItem_(app_cfg_root)
 
         menu.addItem_(NSMenuItem.separatorItem())
 
@@ -871,6 +907,10 @@ class DayInAJarController(NSObject):
         self._post_launch_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
             1.0, self, "onPostLaunchCheck:", None, False
         )
+        # Periodic background sync check (every 5 minutes, generous tolerance for battery)
+        self._start_auto_sync_timer()
+        # Automatically pull latest iPhone entries on app launch
+        self._trigger_background_sync_if_enabled()
 
     def onPostLaunchCheck_(self, timer):
         self._post_launch_timer = None
@@ -907,6 +947,11 @@ class DayInAJarController(NSObject):
             memo_item.setTarget_(self)
             memo_item.setRepresentedObject_(active_jars[0].id)
             menu.addItem_(memo_item)
+
+            list_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("📖 기록 목록 보기...", "ctxOpenEntryList:", "")
+            list_item.setTarget_(self)
+            list_item.setRepresentedObject_(active_jars[0].id)
+            menu.addItem_(list_item)
             menu.addItem_(NSMenuItem.separatorItem())
         elif len(active_jars) > 1:
             memo_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("✍️ 메모 쓰기", None, "")
@@ -918,6 +963,16 @@ class DayInAJarController(NSObject):
                 memo_sub.addItem_(mi)
             memo_root.setSubmenu_(memo_sub)
             menu.addItem_(memo_root)
+
+            list_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("📖 기록 목록 보기", None, "")
+            list_sub = NSMenu.alloc().init()
+            for jar in active_jars:
+                li = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(status_label(jar), "ctxOpenEntryList:", "")
+                li.setTarget_(self)
+                li.setRepresentedObject_(jar.id)
+                list_sub.addItem_(li)
+            list_root.setSubmenu_(list_sub)
+            menu.addItem_(list_root)
             menu.addItem_(NSMenuItem.separatorItem())
 
         if not active_jars:
@@ -1047,6 +1102,33 @@ class DayInAJarController(NSObject):
     # ------------------------------------------------------------------
     # Menu & Context Actions (ObjC selectors)
     # ------------------------------------------------------------------
+    def _open_entry_list(self, jar_id: str) -> None:
+        self._close_all_transient_panels()
+        jar = self.state.get_jar(jar_id)
+        jw = self.jar_windows.get(jar_id)
+        if jar is None or jw is None:
+            return
+        anchor = jw.screen_point_for_norm(0.5, 0.5)
+
+        def _on_select(date_str: str) -> None:
+            if jw.can_click_expand():
+                self._expand_jar(jar.id, instant=True)
+            self._handle_firefly_click(jar.id, date_str)
+
+        def _on_close() -> None:
+            self._list_panel = None
+
+        self._list_panel = EntryListPanel(
+            jar=jar,
+            anchor_screen_pt=anchor,
+            on_select_date=_on_select,
+            on_close=_on_close,
+        )
+        self._list_panel.show()
+
+    def ctxOpenEntryList_(self, sender):
+        self._open_entry_list(str(sender.representedObject()))
+
     def ctxOpenMemo_(self, sender):
         self._open_memo_compose(str(sender.representedObject()))
 
@@ -1261,6 +1343,20 @@ class DayInAJarController(NSObject):
             return
         self._run_sync_in_background(manual=False)
 
+    def _start_auto_sync_timer(self) -> None:
+        if self._sync_poll_timer is not None:
+            return
+        t = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+            AUTO_SYNC_INTERVAL_SEC, self, "onAutoSyncTimer:", None, True
+        )
+        t.setTolerance_(AUTO_SYNC_TOLERANCE_SEC)
+        self._sync_poll_timer = t
+
+    def onAutoSyncTimer_(self, timer):
+        if self._screen_asleep:
+            return
+        self._trigger_background_sync_if_enabled()
+
     def _run_sync_in_background(self, manual: bool = False) -> None:
         if self._mode != "prod" or self._sync_in_flight or not self._sync_config.is_configured():
             return
@@ -1270,16 +1366,18 @@ class DayInAJarController(NSObject):
 
         cfg_copy = SyncConfig.from_dict(self._sync_config.to_dict())
         state_snapshot = AppState.from_dict(self.state.to_dict())
-        storage = self.storage
+        start_revision = self._local_revision
 
         def _worker():
-            ok, merged, err = self._sync_client.sync_now(cfg_copy, storage, state_snapshot)
+            # Background thread ONLY fetches, merges snapshot, and pushes (NO storage.save here!)
+            ok, merged, err = self._sync_client.sync_roundtrip(cfg_copy, state_snapshot)
             payload = {
                 "ok": ok,
                 "merged": merged,
                 "err": err,
                 "last_synced_at": cfg_copy.last_synced_at,
                 "manual": manual,
+                "start_revision": start_revision,
             }
             self.performSelectorOnMainThread_withObject_waitUntilDone_("onSyncCompleted:", payload, False)
 
@@ -1291,6 +1389,8 @@ class DayInAJarController(NSObject):
         manual = bool(payload.get("manual"))
         err = payload.get("err")
         merged = payload.get("merged")
+        start_revision = payload.get("start_revision", self._local_revision)
+        dirty_during_flight = self._local_revision != start_revision
 
         if ok and merged is not None:
             self._sync_last_error = None
@@ -1298,11 +1398,17 @@ class DayInAJarController(NSObject):
             save_sync_config(self._sync_config)
             if self._mode == "prod":
                 old_snapshot = self.state.to_dict()
-                new_snapshot = merged.to_dict()
-                self.state = merged
-                if old_snapshot != new_snapshot and self._memo_panel is None and self._detail_panel is None:
-                    self._rebuild_all_windows()
-            if manual:
+                # Re-merge remote result against CURRENT self.state so edits written during sync are NEVER lost
+                final_merged = merge_app_states(self.state, merged)
+                ok_save, save_err = self.storage.save(final_merged)
+                if ok_save:
+                    self.state = final_merged
+                    new_snapshot = final_merged.to_dict()
+                    if old_snapshot != new_snapshot and self._memo_panel is None and self._detail_panel is None and self._list_panel is None:
+                        self._rebuild_all_windows()
+                else:
+                    self._sync_last_error = save_err or "병합 결과를 로컬에 저장하지 못했어요."
+            if manual and not self._sync_last_error:
                 NSApp.activateIgnoringOtherApps_(True)
                 alert = NSAlert.alloc().init()
                 alert.setMessageText_("🔄 iPhone 동기화 완료")
@@ -1319,6 +1425,9 @@ class DayInAJarController(NSObject):
                 alert.runModal()
 
         self._rebuild_status_menu()
+        # If local edits happened while sync was in flight, schedule one more sync to push them
+        if ok and dirty_during_flight and self._mode == "prod" and self._sync_config.is_configured():
+            self._trigger_background_sync_if_enabled()
 
     def menuSyncNow_(self, sender):
         self._run_sync_in_background(manual=True)
@@ -1658,3 +1767,4 @@ class DayInAJarController(NSObject):
         self._screen_asleep = False
         self._check_midnight_rollover()
         self._sync_timer_state()
+        self._trigger_background_sync_if_enabled()
