@@ -254,6 +254,78 @@ class TestStorageAndIsolation(unittest.TestCase):
             self.assertEqual(prod.store_path.read_text(encoding="utf-8"), prod_snapshot)
             self.assertEqual(len(prod.load().jars[0].entries), len(prod_state.jars[0].entries))
 
+    def test_corrupt_store_archived_and_restored_from_latest_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StorageManager(mode="prod", base_dir=Path(tmp))
+            state = store.load()
+            jar = state.jars[0]
+            ok, err, _ = upsert_entry_atomic(
+                store,
+                state,
+                jar.id,
+                "2026-12-16",
+                "백업에서 살아날 기록",
+                self.skin.interior_polygon,
+                self.skin.moss_top_y,
+                today="2026-12-16",
+            )
+            self.assertTrue(ok, err)
+
+            # Create an older valid backup and a newer corrupt backup
+            store.backup_dir.mkdir(parents=True, exist_ok=True)
+            valid_backup = store.backup_dir / "store-2026-12-16.json"
+            valid_backup.write_text(store.store_path.read_text(encoding="utf-8"), encoding="utf-8")
+            bad_backup = store.backup_dir / "store-2026-12-20.json"
+            bad_backup.write_text("{broken backup", encoding="utf-8")
+
+            # Corrupt live store.json
+            corrupt_raw = "{not valid json!!!"
+            store.store_path.write_text(corrupt_raw, encoding="utf-8")
+
+            reloaded = store.load()
+            self.assertIsNotNone(store.last_corrupt_path)
+            assert store.last_corrupt_path is not None
+            self.assertTrue(store.last_corrupt_path.name.startswith("store.corrupt-"))
+            self.assertTrue(store.last_corrupt_path.is_file())
+            self.assertEqual(store.last_corrupt_path.read_text(encoding="utf-8"), corrupt_raw)
+            self.assertIsNotNone(store.last_recovery_notice)
+            assert store.last_recovery_notice is not None
+            self.assertIn("store-2026-12-16.json", store.last_recovery_notice)
+            # Restored entry matches valid backup
+            self.assertEqual(reloaded.jars[0].entries["2026-12-16"].text, "백업에서 살아날 기록")
+            # Live store.json is now valid JSON again
+            self.assertEqual(store.load().jars[0].entries["2026-12-16"].text, "백업에서 살아날 기록")
+
+    def test_corrupt_store_without_backup_starts_cleanly_and_preserves_corrupt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StorageManager(mode="prod", base_dir=Path(tmp))
+            store.prod_dir.mkdir(parents=True, exist_ok=True)
+            corrupt_raw = "<<<completely broken>>>"
+            store.store_path.write_text(corrupt_raw, encoding="utf-8")
+
+            reloaded = store.load()
+            self.assertIsNotNone(store.last_corrupt_path)
+            assert store.last_corrupt_path is not None
+            self.assertTrue(store.last_corrupt_path.is_file())
+            self.assertEqual(store.last_corrupt_path.read_text(encoding="utf-8"), corrupt_raw)
+            self.assertIsNotNone(store.last_recovery_notice)
+            assert store.last_recovery_notice is not None
+            self.assertIn("복구할 정상 백업이 없어", store.last_recovery_notice)
+            self.assertEqual(len(reloaded.jars), 1)
+            self.assertTrue(store.store_path.is_file())
+
+    def test_corrupt_non_dict_json_handled_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StorageManager(mode="prod", base_dir=Path(tmp))
+            store.prod_dir.mkdir(parents=True, exist_ok=True)
+            store.store_path.write_text("[1, 2, 3]", encoding="utf-8")
+
+            reloaded = store.load()
+            self.assertIsNotNone(store.last_corrupt_path)
+            assert store.last_corrupt_path is not None
+            self.assertEqual(store.last_corrupt_path.read_text(encoding="utf-8"), "[1, 2, 3]")
+            self.assertEqual(len(reloaded.jars), 1)
+
 
 class TestFireflyGlowAndLivingMovement(unittest.TestCase):
     def setUp(self) -> None:

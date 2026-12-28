@@ -7,7 +7,7 @@ import os
 import random
 import shutil
 import tempfile
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -70,6 +70,8 @@ class StorageManager:
         self.active_dir = self.prod_dir if mode == "prod" else self.test_dir
         self.store_path = self.active_dir / "store.json"
         self.backup_dir = self.prod_dir / "backups"
+        self.last_recovery_notice: Optional[str] = None
+        self.last_corrupt_path: Optional[Path] = None
 
         self._assert_isolation()
 
@@ -80,9 +82,40 @@ class StorageManager:
             if resolved_store == resolved_prod or resolved_prod in resolved_store.parents:
                 raise StorageIsolationError("Test mode is forbidden from accessing prod storage.")
 
+    def _archive_corrupt_store(self) -> Optional[Path]:
+        """Move corrupt store.json to store.corrupt-<timestamp>.json without ever deleting it."""
+        if not self.store_path.is_file():
+            return None
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        candidate = self.active_dir / f"store.corrupt-{stamp}.json"
+        idx = 1
+        while candidate.exists():
+            candidate = self.active_dir / f"store.corrupt-{stamp}-{idx}.json"
+            idx += 1
+        shutil.move(str(self.store_path), str(candidate))
+        return candidate
+
+    def _restore_from_latest_backup(self) -> tuple[Optional[AppState], Optional[Path]]:
+        """Try loading rolling backups newest-first; return (state, backup_path) on first valid one."""
+        if self.mode != "prod" or not self.backup_dir.is_dir():
+            return (None, None)
+        backups = sorted(self.backup_dir.glob("store-*.json"), reverse=True)
+        for bp in backups:
+            try:
+                with bp.open("r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if not isinstance(raw, dict):
+                    continue
+                return (AppState.from_dict(raw), bp)
+            except (json.JSONDecodeError, UnicodeDecodeError, ValueError, KeyError, TypeError, OSError):
+                continue
+        return (None, None)
+
     def load(self) -> AppState:
-        """Load persisted AppState, seeding default first jar on empty prod store."""
+        """Load persisted AppState, recovering safely from corrupt JSON without deleting it."""
         self._assert_isolation()
+        self.last_recovery_notice = None
+        self.last_corrupt_path = None
 
         if self.in_memory:
             if self._memory_payload is None:
@@ -96,9 +129,33 @@ class StorageManager:
                 return state
             return AppState()
 
-        with self.store_path.open("r", encoding="utf-8") as f:
-            raw = json.load(f)
-        state = AppState.from_dict(raw)
+        try:
+            with self.store_path.open("r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                raise ValueError("store.json 최상위 형식이 객체(dict)가 아닙니다.")
+            state = AppState.from_dict(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, KeyError, TypeError):
+            corrupt_path = self._archive_corrupt_store()
+            self.last_corrupt_path = corrupt_path
+            corrupt_name = corrupt_path.name if corrupt_path is not None else "store.corrupt.json"
+
+            restored, backup_path = self._restore_from_latest_backup()
+            if restored is not None and backup_path is not None:
+                self.save(restored)
+                self.last_recovery_notice = (
+                    f"저장 파일(store.json)이 손상되어 '{corrupt_name}'으로 안전하게 보관하고, "
+                    f"최근 정상 백업('{backup_path.name}')에서 복구했습니다."
+                )
+                return restored
+
+            fallback = AppState(jars=[create_default_first_jar()] if self.mode == "prod" else [])
+            self.save(fallback)
+            self.last_recovery_notice = (
+                f"저장 파일(store.json)이 손상되어 '{corrupt_name}'으로 안전하게 보관했습니다. "
+                "복구할 정상 백업이 없어 새 상태로 시작했습니다."
+            )
+            return fallback
 
         if self.mode == "prod":
             self._write_daily_backup()

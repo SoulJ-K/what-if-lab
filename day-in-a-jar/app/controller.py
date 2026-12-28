@@ -909,6 +909,18 @@ class DayInAJarController(NSObject):
         )
         # Periodic background sync check (every 5 minutes, generous tolerance for battery)
         self._start_auto_sync_timer()
+        # Notify user calmly if a corrupt store.json was archived and recovered on launch
+        if self._mode == "prod" and self.storage.last_recovery_notice:
+            notice = self.storage.last_recovery_notice
+            self.storage.last_recovery_notice = None
+            print(f"⚠️ {notice}", flush=True)
+            NSApp.activateIgnoringOtherApps_(True)
+            alert = NSAlert.alloc().init()
+            alert.setAlertStyle_(NSAlertStyleWarning)
+            alert.setMessageText_("저장 파일을 안전하게 복구했습니다")
+            alert.setInformativeText_(notice)
+            alert.addButtonWithTitle_("확인")
+            alert.runModal()
         # Automatically pull latest iPhone entries on app launch
         self._trigger_background_sync_if_enabled()
 
