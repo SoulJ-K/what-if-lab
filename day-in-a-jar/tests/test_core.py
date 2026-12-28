@@ -326,6 +326,54 @@ class TestStorageAndIsolation(unittest.TestCase):
             self.assertEqual(store.last_corrupt_path.read_text(encoding="utf-8"), "[1, 2, 3]")
             self.assertEqual(len(reloaded.jars), 1)
 
+    def test_first_run_without_seed_sets_setup_flag_and_keeps_existing_users_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StorageManager(mode="prod", base_dir=Path(tmp))
+            # Brand-new empty store with seed_default_if_empty=False -> no hardcoded CRM jar
+            first = store.load(seed_default_if_empty=False)
+            self.assertTrue(store.needs_first_jar_setup)
+            self.assertEqual(first.jars, [])
+
+            # Existing user store is completely unaffected
+            existing = AppState(jars=[create_jar("내 병", "2026-12-01", end_date=None)])
+            store.save(existing)
+            reloaded = store.load(seed_default_if_empty=False)
+            self.assertFalse(store.needs_first_jar_setup)
+            self.assertEqual(len(reloaded.jars), 1)
+            self.assertEqual(reloaded.jars[0].name, "내 병")
+
+    def test_flock_single_instance_lock_prevents_duplicate(self) -> None:
+        import fcntl
+        import os
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "day_in_a_jar.lock"
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Child process must fail to acquire lock while held
+                code = (
+                    f"from pathlib import Path; import main; "
+                    f"print(main.acquire_single_instance_lock(Path({str(lock_path)!r})))"
+                )
+                proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), "False")
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+
+            # After release, lock can be acquired again cleanly
+            code = (
+                f"from pathlib import Path; import main; "
+                f"print(main.acquire_single_instance_lock(Path({str(lock_path)!r})))"
+            )
+            proc2 = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            self.assertEqual(proc2.stdout.strip(), "True")
+
 
 class TestFireflyGlowAndLivingMovement(unittest.TestCase):
     def setUp(self) -> None:

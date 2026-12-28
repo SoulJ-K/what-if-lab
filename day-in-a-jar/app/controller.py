@@ -330,7 +330,7 @@ class DayInAJarController(NSObject):
         self._mode = "prod"
         self._active_test_preset = None
         self.storage = StorageManager(mode="prod")
-        self.state = self.storage.load()
+        self.state = self.storage.load(seed_default_if_empty=False)
         # Never launch into a completely invisible app if all active jars were previously hidden
         active_jars = [j for j in self.state.jars if not j.is_deleted and j.status == "active"]
         if active_jars and not any(j.is_visible for j in active_jars):
@@ -921,6 +921,31 @@ class DayInAJarController(NSObject):
             alert.setInformativeText_(notice)
             alert.addButtonWithTitle_("확인")
             alert.runModal()
+        # Prompt for first jar name & period when starting on a brand-new empty store
+        if self._mode == "prod" and self.storage.needs_first_jar_setup and not self.state.jars:
+            self.storage.needs_first_jar_setup = False
+            NSApp.activateIgnoringOtherApps_(True)
+            res = show_jar_editor_dialog(
+                title="✨ 첫 유리병 만들기",
+                initial_name="",
+                initial_start=today_str(),
+                initial_end=None,
+                initial_tone="clear",
+                default_start=today_str(),
+            )
+            if res is not None:
+                first_jar = create_jar(
+                    name=res["name"],
+                    start_date=res["start_date"],
+                    end_date=res["end_date"],
+                    glass_tone=res["glass_tone"],
+                    layout=JarLayout(x=120.0, y=140.0, scale=1.0, display_id="main"),
+                )
+                self.state.jars.append(first_jar)
+                self._create_window_for_jar(first_jar)
+                self._save_state()
+                self._rebuild_status_menu()
+                self._sync_timer_state()
         # Automatically pull latest iPhone entries on app launch
         self._trigger_background_sync_if_enabled()
 
@@ -1618,6 +1643,9 @@ class DayInAJarController(NSObject):
             )
             alert.addButtonWithTitle_("확인")
             alert.runModal()
+
+    def applicationWillTerminate_(self, notification):
+        self._flush_dirty_positions()
 
     def menuQuit_(self, sender):
         self._flush_dirty_positions()

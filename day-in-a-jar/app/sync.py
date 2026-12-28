@@ -5,12 +5,13 @@ from __future__ import annotations
 import copy
 import json
 import os
+import subprocess
 import tempfile
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Protocol
 
 from .models import SCHEMA_VERSION, AppState, Entry, Jar, normalize_iso_utc, utc_now_iso
 from .storage import StorageManager
@@ -19,8 +20,83 @@ from .storage import StorageManager
 DEFAULT_CONFIG_PATH = (
     Path.home() / "Library" / "Application Support" / "DayInAJar" / "prod" / "sync_config.json"
 )
+KEYCHAIN_SERVICE = "com.whatiflab.dayinajar.gist"
+KEYCHAIN_ACCOUNT = "github-token"
 GIST_FILENAME = "day-in-a-jar-store.json"
 GITHUB_API_BASE = "https://api.github.com"
+
+
+class TokenStore(Protocol):
+    """Minimal secret storage interface (real macOS Keychain or fake in tests)."""
+
+    def get(self) -> Optional[str]: ...
+    def set(self, token: str) -> tuple[bool, Optional[str]]: ...
+    def delete(self) -> tuple[bool, Optional[str]]: ...
+
+
+class MacOSKeychainStore:
+    """Stores the GitHub Gist token in the native macOS Keychain via `security` CLI."""
+
+    def __init__(self, service: str = KEYCHAIN_SERVICE, account: str = KEYCHAIN_ACCOUNT) -> None:
+        self.service = service
+        self.account = account
+
+    def get(self) -> Optional[str]:
+        try:
+            proc = subprocess.run(
+                ["security", "find-generic-password", "-s", self.service, "-a", self.account, "-w"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode != 0:
+                return None
+            val = proc.stdout.strip()
+            return val or None
+        except Exception:
+            return None
+
+    def set(self, token: str) -> tuple[bool, Optional[str]]:
+        tok = token.strip()
+        if not tok:
+            return self.delete()
+        try:
+            proc = subprocess.run(
+                [
+                    "security",
+                    "add-generic-password",
+                    "-U",
+                    "-s",
+                    self.service,
+                    "-a",
+                    self.account,
+                    "-w",
+                    tok,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode != 0:
+                return (False, "macOS 키체인에 토큰을 저장하지 못했어요.")
+            return (True, None)
+        except Exception:
+            return (False, "macOS 키체인에 접근하지 못했어요.")
+
+    def delete(self) -> tuple[bool, Optional[str]]:
+        try:
+            subprocess.run(
+                ["security", "delete-generic-password", "-s", self.service, "-a", self.account],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            return (True, None)
+        except Exception:
+            return (False, "macOS 키체인에서 토큰을 삭제하지 못했어요.")
+
+
+DEFAULT_KEYCHAIN = MacOSKeychainStore()
 
 
 @dataclass
@@ -35,13 +111,15 @@ class SyncConfig:
     def is_configured(self) -> bool:
         return bool(self.gist_id.strip() and self.token.strip())
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
+    def to_dict(self, include_token: bool = False) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "enabled": bool(self.enabled),
             "gistId": self.gist_id.strip(),
-            "token": self.token.strip(),
             "lastSyncedAt": self.last_synced_at,
         }
+        if include_token and self.token.strip():
+            payload["token"] = self.token.strip()
+        return payload
 
     @classmethod
     def from_dict(cls, data: Optional[dict[str, Any]]) -> "SyncConfig":
@@ -55,29 +133,12 @@ class SyncConfig:
         )
 
 
-def load_sync_config(config_path: Optional[Path] = None) -> SyncConfig:
-    """Load SyncConfig from disk; returns disabled default SyncConfig if missing or invalid."""
-    path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
-    if not path.is_file():
-        return SyncConfig()
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            raw = json.load(f)
-        return SyncConfig.from_dict(raw)
-    except Exception:
-        return SyncConfig()
-
-
-def save_sync_config(
-    cfg: SyncConfig,
-    config_path: Optional[Path] = None,
-) -> tuple[bool, Optional[str]]:
-    """Atomically save SyncConfig with strict 0o600 owner-only permissions."""
-    path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+def _write_sync_config_json(cfg: SyncConfig, path: Path) -> tuple[bool, Optional[str]]:
+    """Atomically write sync_config.json (0o600) WITHOUT plaintext token."""
     tmp_path: Optional[Path] = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(cfg.to_dict(), ensure_ascii=False, indent=2)
+        payload = json.dumps(cfg.to_dict(include_token=False), ensure_ascii=False, indent=2)
         fd, tmp_name = tempfile.mkstemp(prefix=".sync_cfg.", suffix=".tmp", dir=str(path.parent))
         tmp_path = Path(tmp_name)
         try:
@@ -100,6 +161,57 @@ def save_sync_config(
             except OSError:
                 pass
         return (False, f"동기화 설정 저장에 실패했어요: {exc}")
+
+
+def load_sync_config(
+    config_path: Optional[Path] = None,
+    keychain_store: Optional[TokenStore] = None,
+) -> SyncConfig:
+    """Load SyncConfig; migrates any legacy plaintext token into macOS Keychain and strips it from JSON."""
+    path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+    kc = keychain_store if keychain_store is not None else DEFAULT_KEYCHAIN
+    if not path.is_file():
+        return SyncConfig()
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            raw = json.load(f)
+        cfg = SyncConfig.from_dict(raw)
+    except Exception:
+        return SyncConfig()
+
+    legacy_token = cfg.token.strip()
+    if legacy_token:
+        ok_kc, _ = kc.set(legacy_token)
+        if ok_kc:
+            # Remove plaintext token from sync_config.json after Keychain migration succeeds
+            _write_sync_config_json(cfg, path)
+        return cfg
+
+    if cfg.enabled or cfg.gist_id:
+        stored_tok = kc.get()
+        if stored_tok:
+            cfg.token = stored_tok
+    return cfg
+
+
+def save_sync_config(
+    cfg: SyncConfig,
+    config_path: Optional[Path] = None,
+    keychain_store: Optional[TokenStore] = None,
+) -> tuple[bool, Optional[str]]:
+    """Save token to macOS Keychain and persist non-secret sync metadata atomically (0o600)."""
+    path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+    kc = keychain_store if keychain_store is not None else DEFAULT_KEYCHAIN
+
+    tok = cfg.token.strip()
+    if tok:
+        ok_kc, kc_err = kc.set(tok)
+        if not ok_kc:
+            return (False, kc_err or "macOS 키체인에 토큰을 저장하지 못했어요.")
+    else:
+        kc.delete()
+
+    return _write_sync_config_json(cfg, path)
 
 
 def _entry_timestamp(entry: Entry) -> str:

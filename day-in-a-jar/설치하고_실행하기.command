@@ -275,14 +275,14 @@ if command -v codesign >/dev/null 2>&1; then
   codesign --force --sign - "$APP_TARGET" >/dev/null 2>&1 || true
 fi
 
-# 4. 기존 실행 중인 하루유리병 프로세스가 있으면 깔끔하게 종료 후 재시작
-PID_FILE="/tmp/day_in_a_jar.pid"
-if [ -f "$PID_FILE" ]; then
-  OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+# 4. 기존 실행 중인 하루유리병 프로세스가 있으면 정상 종료(SIGTERM) 후 재시작
+LOCK_FILE="$HOME/Library/Application Support/DayInAJar/day_in_a_jar.lock"
+if [ -f "$LOCK_FILE" ]; then
+  OLD_PID="$(cat "$LOCK_FILE" 2>/dev/null || true)"
   if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
     echo "🔄 기존 실행 중인 하루유리병(PID $OLD_PID)을 종료하고 새로 시작합니다..."
     kill -TERM "$OLD_PID" 2>/dev/null || true
-    for _ in 1 2 3 4 5; do
+    for _ in 1 2 3 4 5 6 7 8; do
       if ! kill -0 "$OLD_PID" 2>/dev/null; then
         break
       fi
@@ -293,10 +293,10 @@ if [ -f "$PID_FILE" ]; then
       sleep 0.2
     fi
   fi
-  rm -f "$PID_FILE"
 fi
-pkill -f "$SCRIPT_DIR/main.py" 2>/dev/null || true
-pkill -f "$APP_TARGET/Contents/MacOS/DayInAJar" 2>/dev/null || true
+rm -f "/tmp/day_in_a_jar.pid"
+pkill -TERM -f "$SCRIPT_DIR/main.py" 2>/dev/null || true
+pkill -TERM -f "$APP_TARGET/Contents/MacOS/DayInAJar" 2>/dev/null || true
 sleep 0.2
 
 echo ""

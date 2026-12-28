@@ -72,6 +72,7 @@ class StorageManager:
         self.backup_dir = self.prod_dir / "backups"
         self.last_recovery_notice: Optional[str] = None
         self.last_corrupt_path: Optional[Path] = None
+        self.needs_first_jar_setup: bool = False
 
         self._assert_isolation()
 
@@ -111,22 +112,31 @@ class StorageManager:
                 continue
         return (None, None)
 
-    def load(self) -> AppState:
-        """Load persisted AppState, recovering safely from corrupt JSON without deleting it."""
+    def load(self, seed_default_if_empty: bool = True) -> AppState:
+        """Load persisted AppState, recovering safely from corrupt JSON without deleting it.
+
+        When seed_default_if_empty=False and prod store.json does not exist yet,
+        sets needs_first_jar_setup=True and returns an empty AppState so the UI can
+        prompt the user for their first jar name and period (no hardcoded CRM jar).
+        """
         self._assert_isolation()
         self.last_recovery_notice = None
         self.last_corrupt_path = None
+        self.needs_first_jar_setup = False
 
         if self.in_memory:
             if self._memory_payload is None:
-                return AppState(jars=[create_default_first_jar()] if self.mode == "prod" else [])
+                return AppState(jars=[create_default_first_jar()] if (self.mode == "prod" and seed_default_if_empty) else [])
             return AppState.from_dict(json.loads(self._memory_payload))
 
         if not self.store_path.is_file():
             if self.mode == "prod":
-                state = AppState(jars=[create_default_first_jar()])
-                self.save(state)
-                return state
+                if seed_default_if_empty:
+                    state = AppState(jars=[create_default_first_jar()])
+                    self.save(state)
+                    return state
+                self.needs_first_jar_setup = True
+                return AppState(jars=[])
             return AppState()
 
         try:

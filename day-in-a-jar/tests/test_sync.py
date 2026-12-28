@@ -64,12 +64,29 @@ class _FakeHTTPResponse:
         return None
 
 
+class _FakeKeychainStore:
+    def __init__(self) -> None:
+        self.value: str | None = None
+
+    def get(self) -> str | None:
+        return self.value
+
+    def set(self, token: str) -> tuple[bool, str | None]:
+        self.value = token.strip() or None
+        return (True, None)
+
+    def delete(self) -> tuple[bool, str | None]:
+        self.value = None
+        return (True, None)
+
+
 class TestSyncConfigAndPermissions(unittest.TestCase):
     def test_save_and_load_sync_config_0600(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "prod" / "sync_config.json"
+            kc = _FakeKeychainStore()
             # Missing config returns disabled default
-            empty = load_sync_config(cfg_path)
+            empty = load_sync_config(cfg_path, keychain_store=kc)
             self.assertFalse(empty.enabled)
             self.assertFalse(empty.is_configured())
 
@@ -79,19 +96,51 @@ class TestSyncConfigAndPermissions(unittest.TestCase):
                 token="ghp_secret_test_token_999",
                 last_synced_at="2026-12-22T06:00:00Z",
             )
-            ok, err = save_sync_config(cfg, cfg_path)
+            ok, err = save_sync_config(cfg, cfg_path, keychain_store=kc)
             self.assertTrue(ok, err)
             self.assertTrue(cfg_path.is_file())
 
-            # Verify strict owner-only 0o600 permissions
+            # Verify strict owner-only 0o600 permissions AND token NOT stored in JSON
             mode = stat.S_IMODE(os.stat(cfg_path).st_mode)
             self.assertEqual(mode, 0o600)
+            raw_json = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertNotIn("token", raw_json)
+            self.assertEqual(kc.value, "ghp_secret_test_token_999")
 
-            reloaded = load_sync_config(cfg_path)
+            reloaded = load_sync_config(cfg_path, keychain_store=kc)
             self.assertTrue(reloaded.enabled)
             self.assertEqual(reloaded.gist_id, "abc123gist")
             self.assertEqual(reloaded.token, "ghp_secret_test_token_999")
             self.assertEqual(reloaded.last_synced_at, "2026-12-22T06:00:00Z")
+
+            # Deleting token clears Keychain
+            ok_del, err_del = save_sync_config(SyncConfig(), cfg_path, keychain_store=kc)
+            self.assertTrue(ok_del, err_del)
+            self.assertIsNone(kc.value)
+
+    def test_legacy_plaintext_token_migrated_to_keychain_and_removed_from_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "prod" / "sync_config.json"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "enabled": True,
+                        "gistId": "gist_legacy_1",
+                        "token": "ghp_legacy_plaintext_token",
+                        "lastSyncedAt": "2026-12-20T00:00:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            kc = _FakeKeychainStore()
+            migrated = load_sync_config(cfg_path, keychain_store=kc)
+            self.assertEqual(migrated.token, "ghp_legacy_plaintext_token")
+            self.assertEqual(kc.value, "ghp_legacy_plaintext_token")
+            # Plaintext token must be stripped from sync_config.json after migration
+            disk_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertNotIn("token", disk_data)
+            self.assertEqual(disk_data["gistId"], "gist_legacy_1")
 
 
 class TestMergeAppStates(unittest.TestCase):
