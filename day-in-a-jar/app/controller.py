@@ -11,10 +11,7 @@ Coordinates:
 from __future__ import annotations
 
 import os
-import plistlib
-import threading
 import time
-from pathlib import Path
 from typing import Optional
 
 import objc
@@ -24,40 +21,23 @@ from Cocoa import (
     NSAlertStyleWarning,
     NSApp,
     NSApplicationDidChangeScreenParametersNotification,
-    NSBezierPath,
-    NSBitmapImageRep,
     NSBundle,
-    NSCalibratedRGBColorSpace,
     NSCalendarDayChangedNotification,
-    NSColor,
     NSEvent,
     NSEventMaskKeyDown,
     NSEventMaskLeftMouseDown,
     NSEventMaskRightMouseDown,
-    NSFont,
-    NSGraphicsContext,
-    NSImage,
     NSImageLeft,
     NSImageOnly,
-    NSMakeRect,
-    NSMakeSize,
     NSMenu,
-    NSMenuItem,
     NSNotificationCenter,
     NSObject,
-    NSPasteboard,
-    NSPasteboardTypeString,
     NSScreen,
-    NSSecureTextField,
     NSSquareStatusItemLength,
     NSStatusBar,
-    NSTextAlignmentLeft,
-    NSTextField,
     NSTimer,
     NSVariableStatusItemLength,
-    NSView,
     NSWindowDidChangeOcclusionStateNotification,
-    NSWindowOcclusionStateVisible,
     NSWorkspace,
     NSWorkspaceApplicationKey,
     NSWorkspaceDidActivateApplicationNotification,
@@ -76,6 +56,13 @@ from .memo_popover import (
     StatusPillPanel,
     show_jar_editor_dialog,
 )
+from .menus import (
+    SCALE_PRESETS,
+    TEST_PRESETS,
+    build_jar_context_menu,
+    build_test_mode_submenu,
+    rebuild_status_menu,
+)
 from .models import (
     AppState,
     Jar,
@@ -83,12 +70,26 @@ from .models import (
     active_entries,
     create_jar,
     get_active_entry,
-    status_label,
     today_str,
     utc_now_iso,
 )
 from .storage import StorageManager, build_test_preset
-from .sync import GitHubGistSync, SyncConfig, load_sync_config, merge_app_states, save_sync_config
+from .sync import GitHubGistSync, SyncConfig, load_sync_config
+from .sync_coordinator import (
+    disable_sync,
+    handle_gist_created,
+    handle_sync_completed,
+    open_sync_config_dialog,
+    run_sync_in_background,
+)
+from .system_integration import (
+    LAUNCH_AGENT_LABEL,
+    LAUNCH_AGENT_PLIST,
+    create_status_bar_icon,
+    is_login_autostart_enabled,
+    set_login_autostart_enabled,
+    setup_minimal_edit_menu,
+)
 
 
 ACTIVE_FPS = 24.0
@@ -98,126 +99,6 @@ TIMER_TOLERANCE_IDLE = 0.035
 AUTO_SYNC_INTERVAL_SEC = 300.0
 AUTO_SYNC_TOLERANCE_SEC = 30.0
 FPS = ACTIVE_FPS
-
-LAUNCH_AGENT_LABEL = "com.whatiflab.dayinajar.autostart"
-LAUNCH_AGENT_PLIST = Path.home() / "Library" / "LaunchAgents" / "com.whatiflab.dayinajar.plist"
-
-
-def is_login_autostart_enabled(plist_path: Optional[Path] = None) -> bool:
-    """Return True if the user LaunchAgent plist for macOS login auto-start exists."""
-    target = plist_path or LAUNCH_AGENT_PLIST
-    return target.is_file()
-
-
-def set_login_autostart_enabled(
-    enabled: bool,
-    plist_path: Optional[Path] = None,
-    app_path: str = "/Applications/하루유리병.app",
-) -> tuple[bool, Optional[str]]:
-    """Create or remove the user LaunchAgent plist cleanly."""
-    target = plist_path or LAUNCH_AGENT_PLIST
-    try:
-        if enabled:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "Label": LAUNCH_AGENT_LABEL,
-                "ProgramArguments": ["/usr/bin/open", app_path],
-                "RunAtLoad": True,
-                "LimitLoadToSessionType": "Aqua",
-            }
-            tmp_path = target.with_suffix(".plist.tmp")
-            with tmp_path.open("wb") as f:
-                plistlib.dump(payload, f, fmt=plistlib.FMT_XML)
-            os.replace(tmp_path, target)
-        else:
-            if target.exists():
-                target.unlink()
-        return (True, None)
-    except OSError as exc:
-        return (False, str(exc))
-SCALE_PRESETS = [
-    ("작게 (80%)", 0.80),
-    ("데스크탑 아이콘 크기 (기본 · 100%)", 1.00),
-    ("중간 (180%)", 1.80),
-    ("감상용 크게 (440%)", 4.40),
-]
-TEST_PRESETS = [
-    ("2마리 보기", "2"),
-    ("10마리 보기", "10"),
-    ("50마리 보기", "50"),
-    ("108마리 보기 (만병)", "108"),
-    ("여러 병 동시에 보기 (3개)", "multi_jar"),
-]
-
-
-def _create_status_bar_icon() -> NSImage:
-    """Create a crisp 18x18pt (@2x) monochrome template NSImage of a tiny glass jar."""
-    pt_w, pt_h = 18.0, 18.0
-    sf = 2
-    rep = NSBitmapImageRep.alloc().initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel_(
-        None, int(pt_w * sf), int(pt_h * sf), 8, 4, True, False, NSCalibratedRGBColorSpace, 0, 0
-    )
-    rep.setSize_(NSMakeSize(pt_w, pt_h))
-    ctx = NSGraphicsContext.graphicsContextWithBitmapImageRep_(rep)
-    NSGraphicsContext.saveGraphicsState()
-    try:
-        NSGraphicsContext.setCurrentContext_(ctx)
-        NSColor.blackColor().setStroke()
-        NSColor.blackColor().setFill()
-
-        # Tiny cork on top (bottom-left AppKit coords: y=13.6..16.2)
-        cork = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-            NSMakeRect(6.5, 13.5, 5.0, 2.7), 0.9, 0.9
-        )
-        cork.fill()
-
-        # Jar rim
-        rim = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-            NSMakeRect(5.2, 11.8, 7.6, 1.8), 0.7, 0.7
-        )
-        rim.setLineWidth_(1.15)
-        rim.stroke()
-
-        # Jar body outline
-        body = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-            NSMakeRect(3.4, 1.8, 11.2, 10.2), 3.0, 3.0
-        )
-        body.setLineWidth_(1.35)
-        body.stroke()
-
-        # Two tiny glowing firefly dots inside
-        NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(6.6, 6.4, 2.2, 2.2)).fill()
-        NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(9.8, 4.4, 1.7, 1.7)).fill()
-        ctx.flushGraphics()
-    finally:
-        NSGraphicsContext.restoreGraphicsState()
-
-    img = NSImage.alloc().initWithSize_(NSMakeSize(pt_w, pt_h))
-    img.addRepresentation_(rep)
-    img.setTemplate_(True)
-    return img
-
-
-def setup_minimal_edit_menu() -> None:
-    """Install a minimal Edit menu so Cmd+C/V/X/A/Z work inside Accessory-mode panels."""
-    main_menu = NSMenu.alloc().init()
-    app_item = NSMenuItem.alloc().init()
-    main_menu.addItem_(app_item)
-
-    edit_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Edit", None, "")
-    edit_menu = NSMenu.alloc().initWithTitle_("Edit")
-    for title, action, key in [
-        ("실행 취소", "undo:", "z"),
-        ("다시 실행", "redo:", "Z"),
-        ("오려두기", "cut:", "x"),
-        ("복사", "copy:", "c"),
-        ("붙여넣기", "paste:", "v"),
-        ("모두 선택", "selectAll:", "a"),
-    ]:
-        edit_menu.addItem_(NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, key))
-    edit_item.setSubmenu_(edit_menu)
-    main_menu.addItem_(edit_item)
-    NSApp.setMainMenu_(main_menu)
 
 
 class DayInAJarController(NSObject):
@@ -701,141 +582,10 @@ class DayInAJarController(NSObject):
     # Per-Jar Right-Click Context Menu
     # ------------------------------------------------------------------
     def _build_jar_context_menu(self, jar_id: str) -> Optional[NSMenu]:
-        jar = self.state.get_jar(jar_id)
-        if jar is None:
-            return None
-
-        menu = NSMenu.alloc().init()
-        hdr = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(status_label(jar), None, "")
-        hdr.setEnabled_(False)
-        menu.addItem_(hdr)
-        menu.addItem_(NSMenuItem.separatorItem())
-
-        # Top 4 quick actions (approved layout)
-        item_memo = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("✍️ 메모 쓰기...", "ctxOpenMemo:", "")
-        item_memo.setTarget_(self)
-        item_memo.setRepresentedObject_(jar.id)
-        menu.addItem_(item_memo)
-
-        item_list = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("📖 기록 목록 보기...", "ctxOpenEntryList:", "")
-        item_list.setTarget_(self)
-        item_list.setRepresentedObject_(jar.id)
-        menu.addItem_(item_list)
-
-        new_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("➕ 새 유리병 만들기...", "menuNewJar:", "")
-        new_item.setTarget_(self)
-        menu.addItem_(new_item)
-
-        item_release = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("✨ 코르크 열기 (반딧불이 날리기)", "ctxReleaseFireflies:", "")
-        item_release.setTarget_(self)
-        item_release.setRepresentedObject_(jar.id)
-        menu.addItem_(item_release)
-
-        menu.addItem_(NSMenuItem.separatorItem())
-
-        # Submenu 1: 이 병 설정
-        jar_cfg_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("🫙 이 병 설정", None, "")
-        jar_cfg_menu = NSMenu.alloc().init()
-
-        tone_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("유리 톤", None, "")
-        tone_menu = NSMenu.alloc().init()
-        for label, tone_val in [("투명 유리 (Clear)", "clear"), ("은은한 스모크 (Smoked)", "smoked")]:
-            ti = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(label, "ctxSetGlassTone:", "")
-            ti.setTarget_(self)
-            ti.setRepresentedObject_((jar.id, tone_val))
-            ti.setState_(1 if jar.glass_tone == tone_val else 0)
-            tone_menu.addItem_(ti)
-        tone_item.setSubmenu_(tone_menu)
-        jar_cfg_menu.addItem_(tone_item)
-
-        size_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("크기 조절", None, "")
-        size_menu = NSMenu.alloc().init()
-        for label, sc in SCALE_PRESETS:
-            si = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(label, "ctxSetScale:", "")
-            si.setTarget_(self)
-            si.setRepresentedObject_((jar.id, sc))
-            si.setState_(1 if abs(jar.layout.scale - sc) < 0.04 else 0)
-            size_menu.addItem_(si)
-        size_item.setSubmenu_(size_menu)
-        jar_cfg_menu.addItem_(size_item)
-
-        item_edit = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("✏️ 병 이름 · 기간 수정...", "ctxEditJar:", "")
-        item_edit.setTarget_(self)
-        item_edit.setRepresentedObject_(jar.id)
-        jar_cfg_menu.addItem_(item_edit)
-
-        item_hide = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("👁️ 이 병 숨기기", "ctxHideJar:", "")
-        item_hide.setTarget_(self)
-        item_hide.setRepresentedObject_(jar.id)
-        jar_cfg_menu.addItem_(item_hide)
-
-        item_archive = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("📦 병 보관하기", "ctxArchiveJar:", "")
-        item_archive.setTarget_(self)
-        item_archive.setRepresentedObject_(jar.id)
-        jar_cfg_menu.addItem_(item_archive)
-
-        jar_cfg_menu.addItem_(NSMenuItem.separatorItem())
-
-        item_del = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("🗑️ 병 영구 삭제...", "ctxDeleteJar:", "")
-        item_del.setTarget_(self)
-        item_del.setRepresentedObject_(jar.id)
-        jar_cfg_menu.addItem_(item_del)
-
-        jar_cfg_root.setSubmenu_(jar_cfg_menu)
-        menu.addItem_(jar_cfg_root)
-
-        # Submenu 2: 앱 설정
-        app_cfg_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("⚙️ 앱 설정", None, "")
-        app_cfg_menu = NSMenu.alloc().init()
-
-        glow_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("✨ 반딧불이 밝기 · 글로우 조절...", "menuOpenGlowSettings:", "")
-        glow_item.setTarget_(self)
-        app_cfg_menu.addItem_(glow_item)
-
-        icon_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "📌 상단 메뉴바 아이콘 표시", "menuToggleMenubarIcon:", ""
-        )
-        icon_item.setTarget_(self)
-        icon_item.setState_(1 if self.state.show_menubar_icon else 0)
-        app_cfg_menu.addItem_(icon_item)
-
-        test_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("🧪 개발자 테스트 모드", None, "")
-        test_root.setSubmenu_(self._build_test_mode_submenu())
-        app_cfg_menu.addItem_(test_root)
-
-        if self._mode == "prod":
-            sync_title = "🔄 동기화 중..." if self._sync_in_flight else "🔄 지금 동기화"
-            sync_now_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(sync_title, "menuSyncNow:", "")
-            sync_now_item.setTarget_(self)
-            sync_now_item.setEnabled_(self._sync_config.is_configured() and not self._sync_in_flight)
-            app_cfg_menu.addItem_(sync_now_item)
-
-        app_cfg_root.setSubmenu_(app_cfg_menu)
-        menu.addItem_(app_cfg_root)
-
-        menu.addItem_(NSMenuItem.separatorItem())
-
-        quit_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("❌ 하루유리병 종료", "menuQuit:", "")
-        quit_item.setTarget_(self)
-        menu.addItem_(quit_item)
-
-        return menu
+        return build_jar_context_menu(self, jar_id)
 
     def _build_test_mode_submenu(self) -> NSMenu:
-        test_menu = NSMenu.alloc().init()
-        if self._mode == "test":
-            back_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("↩️ 실제 데이터로 돌아가기", "menuReturnToProd:", "")
-            back_item.setTarget_(self)
-            test_menu.addItem_(back_item)
-            test_menu.addItem_(NSMenuItem.separatorItem())
-
-        for label, preset_key in TEST_PRESETS:
-            pi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(label, "menuSelectTestPreset:", "")
-            pi.setTarget_(self)
-            pi.setRepresentedObject_(preset_key)
-            pi.setState_(1 if (self._mode == "test" and self._active_test_preset == preset_key) else 0)
-            test_menu.addItem_(pi)
-        return test_menu
+        return build_test_mode_submenu(self)
 
     # ------------------------------------------------------------------
     # Menu Bar (NSStatusBar)
@@ -846,7 +596,7 @@ class DayInAJarController(NSObject):
     def _setup_status_bar(self) -> None:
         if self.status_item is not None:
             return
-        self._status_icon = _create_status_bar_icon()
+        self._status_icon = create_status_bar_icon()
         self.status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSSquareStatusItemLength)
         # Unique autosaveName prevents collision with other Python apps (e.g. ocean_app.py -> Item-0)
         self.status_item.setAutosaveName_("com.whatiflab.dayinajar.statusitem")
@@ -962,179 +712,7 @@ class DayInAJarController(NSObject):
             )
 
     def _rebuild_status_menu(self) -> None:
-        if self.status_menu is None:
-            return
-        menu = self.status_menu
-        menu.removeAllItems()
-
-        mode_text = (
-            f"⚠️ 테스트 모드 ({self._active_test_preset}) · 실제 기록 분리됨"
-            if self._mode == "test"
-            else "✨ 하루유리병 · 실제 기록 모드"
-        )
-        mode_hdr = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(mode_text, None, "")
-        mode_hdr.setEnabled_(False)
-        menu.addItem_(mode_hdr)
-        menu.addItem_(NSMenuItem.separatorItem())
-
-        # Active jars & prominent top-level Memo Writing
-        active_jars = [j for j in self.state.jars if not j.is_deleted and j.status == "active"]
-        if len(active_jars) == 1:
-            memo_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("✍️ 메모 쓰기...", "ctxOpenMemo:", "")
-            memo_item.setTarget_(self)
-            memo_item.setRepresentedObject_(active_jars[0].id)
-            menu.addItem_(memo_item)
-
-            list_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("📖 기록 목록 보기...", "ctxOpenEntryList:", "")
-            list_item.setTarget_(self)
-            list_item.setRepresentedObject_(active_jars[0].id)
-            menu.addItem_(list_item)
-            menu.addItem_(NSMenuItem.separatorItem())
-        elif len(active_jars) > 1:
-            memo_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("✍️ 메모 쓰기", None, "")
-            memo_sub = NSMenu.alloc().init()
-            for jar in active_jars:
-                mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(status_label(jar), "ctxOpenMemo:", "")
-                mi.setTarget_(self)
-                mi.setRepresentedObject_(jar.id)
-                memo_sub.addItem_(mi)
-            memo_root.setSubmenu_(memo_sub)
-            menu.addItem_(memo_root)
-
-            list_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("📖 기록 목록 보기", None, "")
-            list_sub = NSMenu.alloc().init()
-            for jar in active_jars:
-                li = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(status_label(jar), "ctxOpenEntryList:", "")
-                li.setTarget_(self)
-                li.setRepresentedObject_(jar.id)
-                list_sub.addItem_(li)
-            list_root.setSubmenu_(list_sub)
-            menu.addItem_(list_root)
-            menu.addItem_(NSMenuItem.separatorItem())
-
-        if not active_jars:
-            empty_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("(활성 유리병 없음)", None, "")
-            empty_item.setEnabled_(False)
-            menu.addItem_(empty_item)
-        else:
-            for jar in active_jars:
-                ji = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                    status_label(jar), "menuToggleJarVisible:", ""
-                )
-                ji.setTarget_(self)
-                ji.setRepresentedObject_(jar.id)
-                ji.setState_(1 if jar.is_visible else 0)
-                menu.addItem_(ji)
-
-        menu.addItem_(NSMenuItem.separatorItem())
-
-        new_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("➕ 새 유리병 만들기...", "menuNewJar:", "n")
-        new_item.setTarget_(self)
-        menu.addItem_(new_item)
-
-        # Archived jars submenu
-        archived_jars = [j for j in self.state.jars if not j.is_deleted and j.status == "archived"]
-        arch_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            f"📦 보관한 병 ({len(archived_jars)})", None, ""
-        )
-        arch_menu = NSMenu.alloc().init()
-        if not archived_jars:
-            none_i = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("보관한 병이 없습니다", None, "")
-            none_i.setEnabled_(False)
-            arch_menu.addItem_(none_i)
-        else:
-            for jar in archived_jars:
-                sub_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(status_label(jar), None, "")
-                sub = NSMenu.alloc().init()
-                r_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("바탕화면으로 꺼내기", "ctxRestoreJar:", "")
-                r_item.setTarget_(self)
-                r_item.setRepresentedObject_(jar.id)
-                sub.addItem_(r_item)
-
-                d_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("영구 삭제...", "ctxDeleteJar:", "")
-                d_item.setTarget_(self)
-                d_item.setRepresentedObject_(jar.id)
-                sub.addItem_(d_item)
-                sub_root.setSubmenu_(sub)
-                arch_menu.addItem_(sub_root)
-        arch_root.setSubmenu_(arch_menu)
-        menu.addItem_(arch_root)
-
-        # Firefly glow settings
-        glow_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("✨ 반딧불이 밝기 · 글로우 조절...", "menuOpenGlowSettings:", "")
-        glow_item.setTarget_(self)
-        menu.addItem_(glow_item)
-
-        top_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("📌 항상 위에 표시 (기본: 바탕화면 위)", "menuToggleAlwaysOnTop:", "")
-        top_item.setTarget_(self)
-        top_item.setState_(1 if self._always_on_top else 0)
-        menu.addItem_(top_item)
-
-        autostart_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "🚀 맥북 로그인 시 자동 실행", "menuToggleLoginAutostart:", ""
-        )
-        autostart_item.setTarget_(self)
-        autostart_item.setState_(1 if is_login_autostart_enabled() else 0)
-        menu.addItem_(autostart_item)
-
-        icon_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "📌 상단 메뉴바 아이콘 표시", "menuToggleMenubarIcon:", ""
-        )
-        icon_item.setTarget_(self)
-        icon_item.setState_(1 if self.state.show_menubar_icon else 0)
-        menu.addItem_(icon_item)
-
-        if self._mode == "prod":
-            sync_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("🔄 iPhone 동기화", None, "")
-            sync_sub = NSMenu.alloc().init()
-
-            if self._sync_in_flight:
-                st_txt = "동기화 중..."
-            elif self._sync_last_error:
-                st_txt = f"⚠️ {self._sync_last_error}"
-            elif self._sync_config.is_configured():
-                last_t = self._sync_config.last_synced_at or "아직 동기화 전"
-                st_txt = f"연결됨 · {last_t}"
-            else:
-                st_txt = "미설정 (오프라인 로컬 모드)"
-
-            st_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(st_txt, None, "")
-            st_item.setEnabled_(False)
-            sync_sub.addItem_(st_item)
-            sync_sub.addItem_(NSMenuItem.separatorItem())
-
-            now_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("🔄 지금 동기화", "menuSyncNow:", "")
-            now_item.setTarget_(self)
-            now_item.setEnabled_(self._sync_config.is_configured() and not self._sync_in_flight)
-            sync_sub.addItem_(now_item)
-
-            cfg_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("⚙️ 동기화 설정...", "menuConfigureSync:", "")
-            cfg_item.setTarget_(self)
-            sync_sub.addItem_(cfg_item)
-
-            if self._sync_config.is_configured():
-                sync_sub.addItem_(NSMenuItem.separatorItem())
-                off_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                    "🔌 동기화 끄기 / 삭제...", "menuDisableSync:", ""
-                )
-                off_item.setTarget_(self)
-                sync_sub.addItem_(off_item)
-
-            sync_root.setSubmenu_(sync_sub)
-            menu.addItem_(sync_root)
-
-        menu.addItem_(NSMenuItem.separatorItem())
-
-        # Dev Test Mode submenu
-        test_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("🧪 개발자 테스트 모드", None, "")
-        test_root.setSubmenu_(self._build_test_mode_submenu())
-        menu.addItem_(test_root)
-
-        menu.addItem_(NSMenuItem.separatorItem())
-
-        quit_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("❌ 하루유리병 종료", "menuQuit:", "q")
-        quit_item.setTarget_(self)
-        menu.addItem_(quit_item)
+        rebuild_status_menu(self)
 
     # ------------------------------------------------------------------
     # Menu & Context Actions (ObjC selectors)
@@ -1395,209 +973,22 @@ class DayInAJarController(NSObject):
         self._trigger_background_sync_if_enabled()
 
     def _run_sync_in_background(self, manual: bool = False) -> None:
-        if self._mode != "prod" or self._sync_in_flight or not self._sync_config.is_configured():
-            return
-        self._sync_in_flight = True
-        self._sync_last_error = None
-        self._rebuild_status_menu()
-
-        cfg_copy = SyncConfig.from_dict(self._sync_config.to_dict())
-        state_snapshot = AppState.from_dict(self.state.to_dict())
-        start_revision = self._local_revision
-
-        def _worker():
-            # Background thread ONLY fetches, merges snapshot, and pushes (NO storage.save here!)
-            ok, merged, err = self._sync_client.sync_roundtrip(cfg_copy, state_snapshot)
-            payload = {
-                "ok": ok,
-                "merged": merged,
-                "err": err,
-                "last_synced_at": cfg_copy.last_synced_at,
-                "manual": manual,
-                "start_revision": start_revision,
-            }
-            self.performSelectorOnMainThread_withObject_waitUntilDone_("onSyncCompleted:", payload, False)
-
-        threading.Thread(target=_worker, daemon=True).start()
+        run_sync_in_background(self, manual=manual)
 
     def onSyncCompleted_(self, payload):
-        self._sync_in_flight = False
-        ok = bool(payload.get("ok"))
-        manual = bool(payload.get("manual"))
-        err = payload.get("err")
-        merged = payload.get("merged")
-        start_revision = payload.get("start_revision", self._local_revision)
-        dirty_during_flight = self._local_revision != start_revision
-
-        if ok and merged is not None:
-            self._sync_last_error = None
-            self._sync_config.last_synced_at = payload.get("last_synced_at")
-            save_sync_config(self._sync_config)
-            if self._mode == "prod":
-                old_snapshot = self.state.to_dict()
-                # Re-merge remote result against CURRENT self.state so edits written during sync are NEVER lost
-                final_merged = merge_app_states(self.state, merged)
-                ok_save, save_err = self.storage.save(final_merged)
-                if ok_save:
-                    self.state = final_merged
-                    new_snapshot = final_merged.to_dict()
-                    if old_snapshot != new_snapshot and self._memo_panel is None and self._detail_panel is None and self._list_panel is None:
-                        self._rebuild_all_windows()
-                else:
-                    self._sync_last_error = save_err or "병합 결과를 로컬에 저장하지 못했어요."
-            if manual and not self._sync_last_error:
-                NSApp.activateIgnoringOtherApps_(True)
-                alert = NSAlert.alloc().init()
-                alert.setMessageText_("🔄 iPhone 동기화 완료")
-                alert.setInformativeText_("맥북과 iPhone의 유리병 기록이 안전하게 병합되었습니다.")
-                alert.runModal()
-        else:
-            self._sync_last_error = str(err or "동기화에 실패했습니다.")
-            if manual:
-                NSApp.activateIgnoringOtherApps_(True)
-                alert = NSAlert.alloc().init()
-                alert.setAlertStyle_(NSAlertStyleWarning)
-                alert.setMessageText_("동기화 실패")
-                alert.setInformativeText_(self._sync_last_error)
-                alert.runModal()
-
-        self._rebuild_status_menu()
-        # If local edits happened while sync was in flight, schedule one more sync to push them
-        if ok and dirty_during_flight and self._mode == "prod" and self._sync_config.is_configured():
-            self._trigger_background_sync_if_enabled()
+        handle_sync_completed(self, payload)
 
     def menuSyncNow_(self, sender):
-        self._run_sync_in_background(manual=True)
+        run_sync_in_background(self, manual=True)
 
     def menuConfigureSync_(self, sender):
-        if self._mode != "prod":
-            return
-        NSApp.activateIgnoringOtherApps_(True)
-        alert = NSAlert.alloc().init()
-        alert.setMessageText_("🔄 iPhone 동기화 설정 (Private Gist)")
-        alert.setInformativeText_(
-            "비공개 GitHub Gist로 맥북과 아이폰을 동기화합니다.\n"
-            "Gist ID를 비워 두면 새 비공개 Gist를 자동으로 생성합니다.\n"
-            "(토큰은 이 맥의 전용 설정 파일에만 안전하게 보관됩니다.)"
-        )
-        alert.addButtonWithTitle_("저장 및 연결")
-        alert.addButtonWithTitle_("취소")
-
-        acc = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 320, 76))
-        lbl_tok = NSTextField.labelWithString_("GitHub 토큰 (출입증)")
-        lbl_tok.setFrame_(NSMakeRect(0, 50, 125, 20))
-        lbl_tok.setAlignment_(NSTextAlignmentLeft)
-        lbl_tok.setFont_(NSFont.systemFontOfSize_(11.5))
-        acc.addSubview_(lbl_tok)
-
-        tok_tf = NSSecureTextField.alloc().initWithFrame_(NSMakeRect(130, 48, 186, 24))
-        tok_tf.setStringValue_(self._sync_config.token)
-        tok_tf.setPlaceholderString_("gist 권한 토큰")
-        acc.addSubview_(tok_tf)
-
-        lbl_gid = NSTextField.labelWithString_("Gist ID (선택)")
-        lbl_gid.setFrame_(NSMakeRect(0, 14, 125, 20))
-        lbl_gid.setAlignment_(NSTextAlignmentLeft)
-        lbl_gid.setFont_(NSFont.systemFontOfSize_(11.5))
-        acc.addSubview_(lbl_gid)
-
-        gid_tf = NSTextField.alloc().initWithFrame_(NSMakeRect(130, 12, 186, 24))
-        gid_tf.setStringValue_(self._sync_config.gist_id)
-        gid_tf.setPlaceholderString_("비워두면 자동 생성")
-        acc.addSubview_(gid_tf)
-
-        alert.setAccessoryView_(acc)
-        if alert.runModal() != NSAlertFirstButtonReturn:
-            return
-
-        token = str(tok_tf.stringValue()).strip()
-        gist_id = str(gid_tf.stringValue()).strip()
-        if not token:
-            err_a = NSAlert.alloc().init()
-            err_a.setMessageText_("GitHub 토큰(출입증)을 입력해 주세요.")
-            err_a.runModal()
-            return
-
-        if gist_id:
-            self._sync_config = SyncConfig(
-                enabled=True,
-                gist_id=gist_id,
-                token=token,
-                last_synced_at=self._sync_config.last_synced_at,
-            )
-            save_sync_config(self._sync_config)
-            self._rebuild_status_menu()
-            self._run_sync_in_background(manual=True)
-            return
-
-        # Create a brand-new Private Gist in background
-        self._sync_in_flight = True
-        self._sync_last_error = None
-        self._rebuild_status_menu()
-        state_snapshot = AppState.from_dict(self.state.to_dict())
-
-        def _create_worker():
-            ok, new_gist_id, err = self._sync_client.create_private_gist(token, state_snapshot)
-            payload = {"ok": ok, "gist_id": new_gist_id, "token": token, "err": err}
-            self.performSelectorOnMainThread_withObject_waitUntilDone_("onCreateGistCompleted:", payload, False)
-
-        threading.Thread(target=_create_worker, daemon=True).start()
+        open_sync_config_dialog(self)
 
     def onCreateGistCompleted_(self, payload):
-        self._sync_in_flight = False
-        ok = bool(payload.get("ok"))
-        new_gist_id = payload.get("gist_id")
-        token = payload.get("token") or ""
-        err = payload.get("err")
-
-        if ok and new_gist_id:
-            self._sync_config = SyncConfig(
-                enabled=True,
-                gist_id=str(new_gist_id),
-                token=str(token),
-                last_synced_at=utc_now_iso(),
-            )
-            save_sync_config(self._sync_config)
-            self._sync_last_error = None
-            self._rebuild_status_menu()
-
-            NSApp.activateIgnoringOtherApps_(True)
-            done_a = NSAlert.alloc().init()
-            done_a.setMessageText_("✨ 새 비공개 Gist 연결 완료!")
-            done_a.setInformativeText_(
-                f"생성된 Gist ID:\n{new_gist_id}\n\n"
-                "이 Gist ID와 같은 GitHub 토큰을 아이폰 하루유리병 앱의 [동기화]에 입력하면 바로 연동됩니다."
-            )
-            done_a.addButtonWithTitle_("Gist ID 복사")
-            done_a.addButtonWithTitle_("닫기")
-            if done_a.runModal() == NSAlertFirstButtonReturn:
-                pb = NSPasteboard.generalPasteboard()
-                pb.clearContents()
-                pb.setString_forType_(str(new_gist_id), NSPasteboardTypeString)
-        else:
-            self._sync_last_error = str(err or "Gist 생성에 실패했습니다.")
-            self._rebuild_status_menu()
-            NSApp.activateIgnoringOtherApps_(True)
-            err_a = NSAlert.alloc().init()
-            err_a.setAlertStyle_(NSAlertStyleWarning)
-            err_a.setMessageText_("비공개 Gist 생성 실패")
-            err_a.setInformativeText_(self._sync_last_error)
-            err_a.runModal()
+        handle_gist_created(self, payload)
 
     def menuDisableSync_(self, sender):
-        NSApp.activateIgnoringOtherApps_(True)
-        alert = NSAlert.alloc().init()
-        alert.setAlertStyle_(NSAlertStyleWarning)
-        alert.setMessageText_("iPhone 동기화를 끄고 설정을 삭제할까요?")
-        alert.setInformativeText_("로컬 유리병 기록은 그대로 유지되며, 저장된 토큰과 Gist 연결만 해제됩니다.")
-        alert.addButtonWithTitle_("연결 해제")
-        alert.addButtonWithTitle_("취소")
-        if alert.runModal() != NSAlertFirstButtonReturn:
-            return
-        self._sync_config = SyncConfig(enabled=False, gist_id="", token="", last_synced_at=None)
-        save_sync_config(self._sync_config)
-        self._sync_last_error = None
-        self._rebuild_status_menu()
+        disable_sync(self)
 
     def menuOpenGlowSettings_(self, sender):
         if self._glow_panel is not None:

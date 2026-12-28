@@ -1,9 +1,13 @@
-const CACHE_NAME = "day-in-a-jar-mobile-v4";
+const CACHE_NAME = "day-in-a-jar-mobile-v5";
 const PRECACHE_URLS = [
   "./",
   "./index.html",
   "./style.css?v=3",
-  "./app.js",
+  "./app.js?v=5",
+  "./js/state.js",
+  "./js/gist-sync.js",
+  "./js/firefly-sim.js",
+  "./js/renderer.js",
   "./manifest.webmanifest",
   "./assets/jar_front.png",
   "./assets/cork.png",
