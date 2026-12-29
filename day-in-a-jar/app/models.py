@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+import math
 from typing import Any, Optional
 import uuid
 
@@ -55,7 +57,10 @@ def today_str(now: Optional[date] = None) -> str:
 
 
 def _clamp(value: float, lo: float, hi: float) -> float:
-    return max(lo, min(hi, float(value)))
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"Non-finite numeric value: {value!r}")
+    return max(lo, min(hi, fval))
 
 
 @dataclass
@@ -69,6 +74,7 @@ class FireflyConfig:
     glow_intensity: float = 0.72
     min_blink_period_sec: float = 5.0
     max_blink_period_sec: float = 10.5
+    updated_at: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.normalize()
@@ -88,9 +94,21 @@ class FireflyConfig:
         self.max_blink_period_sec = _clamp(
             self.max_blink_period_sec, self.min_blink_period_sec + 0.5, 30.0
         )
+        self.updated_at = normalize_iso_utc(self.updated_at) if self.updated_at else None
+
+    def values_tuple(self) -> tuple[float, float, float, float, float, float, float]:
+        return (
+            round(self.today_brightness, 4),
+            round(self.past_max_brightness, 4),
+            round(self.past_min_brightness, 4),
+            round(self.glow_radius_pt, 2),
+            round(self.glow_intensity, 4),
+            round(self.min_blink_period_sec, 2),
+            round(self.max_blink_period_sec, 2),
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "todayBrightness": round(self.today_brightness, 4),
             "pastMaxBrightness": round(self.past_max_brightness, 4),
             "pastMinBrightness": round(self.past_min_brightness, 4),
@@ -99,6 +117,9 @@ class FireflyConfig:
             "minBlinkPeriodSec": round(self.min_blink_period_sec, 2),
             "maxBlinkPeriodSec": round(self.max_blink_period_sec, 2),
         }
+        if self.updated_at:
+            payload["updatedAt"] = self.updated_at
+        return payload
 
     @classmethod
     def from_dict(cls, data: Optional[dict[str, Any]]) -> "FireflyConfig":
@@ -112,6 +133,7 @@ class FireflyConfig:
             glow_intensity=float(data.get("glowIntensity", 0.72)),
             min_blink_period_sec=float(data.get("minBlinkPeriodSec", 5.0)),
             max_blink_period_sec=float(data.get("maxBlinkPeriodSec", 10.5)),
+            updated_at=normalize_iso_utc(data.get("updatedAt")) if data.get("updatedAt") else None,
         )
 
 
@@ -215,6 +237,15 @@ class Entry:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Entry":
+        if not isinstance(data, dict):
+            raise TypeError("Entry data must be a dict.")
+        raw_ff = data.get("firefly")
+        if raw_ff is None:
+            ff = FireflyState(u=0.5, v=0.62)
+        elif isinstance(raw_ff, dict):
+            ff = FireflyState.from_dict(raw_ff)
+        else:
+            raise TypeError("Entry firefly field must be a dict.")
         now = utc_now_iso()
         created = normalize_iso_utc(data.get("createdAt")) or now
         updated = normalize_iso_utc(data.get("updatedAt")) or created
@@ -224,7 +255,7 @@ class Entry:
             text=str(data.get("text", "")),
             created_at=created,
             updated_at=updated,
-            firefly=FireflyState.from_dict(data.get("firefly", {})),
+            firefly=ff,
             deleted_at=deleted,
         )
 
@@ -322,41 +353,87 @@ class Jar:
         return payload
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Jar":
-        raw_entries = data.get("entries", {})
-        entries: dict[str, Entry] = {}
-        if isinstance(raw_entries, dict):
-            for date_key, entry_data in raw_entries.items():
-                if isinstance(entry_data, dict):
-                    entry_copy = dict(entry_data)
-                    entry_copy.setdefault("date", date_key)
-                    entry = Entry.from_dict(entry_copy)
-                    entries[entry.date] = entry
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        skipped_out: Optional[list[dict[str, Any]]] = None,
+    ) -> "Jar":
+        if not isinstance(data, dict):
+            raise TypeError("Jar data must be a dict.")
+        raw_start = data.get("startDate")
+        if not isinstance(raw_start, str):
+            raise ValueError("startDate 문자열이 없습니다.")
+        raw_end = data.get("endDate")
+        if raw_end is not None and not isinstance(raw_end, str):
+            raise ValueError("endDate 형식이 올바르지 않습니다.")
+
+        jar_id = str(data.get("id") or f"jar_{uuid.uuid4().hex[:10]}")
+        jar_name = str(data.get("name", "이름 없는 병"))
         created = normalize_iso_utc(data.get("createdAt")) or utc_now_iso()
         archived = normalize_iso_utc(data.get("archivedAt")) if data.get("archivedAt") else None
         deleted = normalize_iso_utc(data.get("deletedAt")) if data.get("deletedAt") else None
-        # Legacy migration: derive updatedAt from deletedAt/archivedAt/createdAt when absent
         updated = (
             normalize_iso_utc(data.get("updatedAt"))
             if data.get("updatedAt")
             else max(deleted or "", archived or "", created)
         )
-        return cls(
-            id=str(data.get("id") or f"jar_{uuid.uuid4().hex[:10]}"),
-            name=str(data.get("name", "이름 없는 병")),
-            start_date=str(data["startDate"]),
-            end_date=data.get("endDate"),
+
+        # Validate jar header fields first (before parsing entries) so an invalid jar fails cleanly as one unit
+        jar = cls(
+            id=jar_id,
+            name=jar_name,
+            start_date=raw_start,
+            end_date=raw_end,
             status=str(data.get("status", "active")),
             is_visible=bool(data.get("isVisible", True)),
             glass_tone=str(data.get("glassTone", "clear")),
             skin_id=str(data.get("skinId", "default")),
             layout=JarLayout.from_dict(data.get("layout")),
-            entries=entries,
+            entries={},
             created_at=created,
             archived_at=archived,
             updated_at=updated,
             deleted_at=deleted,
         )
+
+        raw_entries = data.get("entries", {})
+        entries: dict[str, Entry] = {}
+        if raw_entries is None:
+            raw_entries = {}
+        if not isinstance(raw_entries, dict):
+            if skipped_out is not None:
+                skipped_out.append(
+                    {
+                        "kind": "entries",
+                        "jarId": jar.id,
+                        "jarName": jar.name,
+                        "reason": "entries 필드가 객체(dict)가 아닙니다.",
+                        "raw": copy.deepcopy(raw_entries),
+                    }
+                )
+        else:
+            for date_key, entry_data in raw_entries.items():
+                try:
+                    if not isinstance(entry_data, dict):
+                        raise TypeError("기록 항목이 객체(dict)가 아닙니다.")
+                    entry_copy = dict(entry_data)
+                    entry_copy.setdefault("date", date_key)
+                    entry = Entry.from_dict(entry_copy)
+                    entries[entry.date] = entry
+                except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                    if skipped_out is not None:
+                        skipped_out.append(
+                            {
+                                "kind": "entry",
+                                "jarId": jar.id,
+                                "jarName": jar.name,
+                                "date": str(date_key),
+                                "reason": str(exc),
+                                "raw": copy.deepcopy(entry_data),
+                            }
+                        )
+        jar.entries = entries
+        return jar
 
 
 @dataclass
@@ -385,15 +462,49 @@ class AppState:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "AppState":
-        settings = data.get("settings", {}) if isinstance(data, dict) else {}
-        firefly_cfg = FireflyConfig.from_dict(
-            settings.get("firefly") if isinstance(settings, dict) else None
-        )
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        skipped_out: Optional[list[dict[str, Any]]] = None,
+    ) -> "AppState":
+        if not isinstance(data, dict):
+            raise ValueError("최상위 데이터 형식이 객체(dict)가 아닙니다.")
+        if "jars" in data and not isinstance(data.get("jars"), list):
+            raise ValueError("jars 필드가 배열(list)이 아닙니다.")
+
+        settings = data.get("settings", {})
+        try:
+            firefly_cfg = FireflyConfig.from_dict(
+                settings.get("firefly") if isinstance(settings, dict) else None
+            )
+        except (ValueError, TypeError):
+            firefly_cfg = FireflyConfig()
         show_icon = bool(settings.get("showMenubarIcon", True)) if isinstance(settings, dict) else True
-        raw_jars = data.get("jars", []) if isinstance(data, dict) else []
-        jars = [Jar.from_dict(item) for item in raw_jars if isinstance(item, dict)]
-        raw_version = int(data.get("schemaVersion", 1)) if isinstance(data, dict) else SCHEMA_VERSION
+
+        raw_jars = data.get("jars", [])
+        jars: list[Jar] = []
+        for idx, item in enumerate(raw_jars):
+            try:
+                if not isinstance(item, dict):
+                    raise TypeError("유리병 항목이 객체(dict)가 아닙니다.")
+                jars.append(Jar.from_dict(item, skipped_out=skipped_out))
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                if skipped_out is not None:
+                    skipped_out.append(
+                        {
+                            "kind": "jar",
+                            "index": idx,
+                            "jarId": item.get("id") if isinstance(item, dict) else None,
+                            "jarName": item.get("name") if isinstance(item, dict) else None,
+                            "reason": str(exc),
+                            "raw": copy.deepcopy(item),
+                        }
+                    )
+
+        try:
+            raw_version = int(data.get("schemaVersion", 1))
+        except (ValueError, TypeError):
+            raw_version = SCHEMA_VERSION
         return cls(
             schema_version=max(raw_version, SCHEMA_VERSION),
             firefly_config=firefly_cfg,

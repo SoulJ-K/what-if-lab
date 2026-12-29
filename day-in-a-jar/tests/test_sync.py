@@ -471,6 +471,41 @@ class TestMergeAppStates(unittest.TestCase):
         self.assertFalse(entry.is_deleted)
         self.assertEqual(normalize_iso_utc("2026-12-02T10:20:40.789+00:00"), "2026-12-02T10:20:40Z")
 
+    def test_firefly_glow_settings_merge_lww_and_legacy_custom_fallback(self) -> None:
+        # 1) Legacy custom settings (no updatedAt) beat untouched default settings (no updatedAt)
+        iphone_default = AppState(firefly_config=FireflyConfig())
+        mac_legacy_custom = AppState(
+            firefly_config=FireflyConfig(
+                today_brightness=0.82,
+                past_max_brightness=0.68,
+                glow_radius_pt=22.0,
+            )
+        )
+        merged_legacy = merge_app_states(iphone_default, mac_legacy_custom)
+        self.assertAlmostEqual(merged_legacy.firefly_config.glow_radius_pt, 22.0)
+        self.assertAlmostEqual(merged_legacy.firefly_config.today_brightness, 0.82)
+
+        # 2) Newer updatedAt wins in both directions (including resetting back to default 14.0)
+        older_custom = AppState(
+            firefly_config=FireflyConfig(
+                glow_radius_pt=24.0,
+                updated_at="2026-12-28T10:00:00Z",
+            )
+        )
+        newer_reset = AppState(
+            firefly_config=FireflyConfig(
+                glow_radius_pt=14.0,
+                updated_at="2026-12-29T10:00:00Z",
+            )
+        )
+        m1 = merge_app_states(older_custom, newer_reset)
+        self.assertAlmostEqual(m1.firefly_config.glow_radius_pt, 14.0)
+        self.assertEqual(m1.firefly_config.updated_at, "2026-12-29T10:00:00Z")
+
+        m2 = merge_app_states(newer_reset, older_custom)
+        self.assertAlmostEqual(m2.firefly_config.glow_radius_pt, 14.0)
+        self.assertEqual(m2.firefly_config.updated_at, "2026-12-29T10:00:00Z")
+
 
 class TestGitHubGistSyncMocked(unittest.TestCase):
     def test_create_private_gist_and_sync_now_roundtrip(self) -> None:
@@ -637,6 +672,169 @@ class TestGitHubGistSyncMocked(unittest.TestCase):
         )
         self.assertEqual(final_merged.jars[0].entries["2026-12-16"].text, "동기화 중 새로 쓴 메모")
         self.assertTrue(current_rev != start_rev)
+
+    def test_remote_bad_jar_or_entry_skipped_without_failing_sync(self) -> None:
+        sync = GitHubGistSync()
+        cfg = SyncConfig(enabled=True, gist_id="gist_partial_bad", token="ghp_tok")
+        local_state = AppState(jars=[create_default_first_jar()])
+
+        good_remote_jar = create_default_first_jar().to_dict()
+        good_remote_jar["entries"] = {
+            "2026-12-15": _make_entry("2026-12-15", "정상 원격 기록", "2026-12-15T10:00:00Z").to_dict(),
+            "not-a-date": {"date": "not-a-date", "text": "깨진 원격 기록"},
+        }
+        bad_remote_jar = {
+            "id": "jar_remote_broken",
+            "name": "원격 깨진 병",
+            "startDate": "2026-12-25",
+            "endDate": "2026-12-01",
+            "entries": {},
+        }
+        remote_payload = {"schemaVersion": SCHEMA_VERSION, "jars": [good_remote_jar, bad_remote_jar]}
+
+        def fake_urlopen(req, timeout=12.0):
+            if req.get_method() == "GET":
+                return _FakeHTTPResponse(
+                    {
+                        "id": "gist_partial_bad",
+                        "files": {
+                            GIST_FILENAME: {
+                                "content": json.dumps(remote_payload, ensure_ascii=False),
+                                "truncated": False,
+                            }
+                        },
+                    }
+                )
+            if req.get_method() == "PATCH":
+                return _FakeHTTPResponse({"id": "gist_partial_bad"})
+            raise AssertionError(f"Unexpected method: {req.get_method()}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prod_storage = StorageManager(mode="prod", base_dir=Path(tmp))
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                ok, merged, err = sync.sync_now(cfg, prod_storage, local_state)
+
+            self.assertTrue(ok, err)
+            assert merged is not None
+            self.assertEqual(len(merged.jars), 1)
+            self.assertEqual(list(merged.jars[0].entries.keys()), ["2026-12-15"])
+            self.assertEqual(len(sync.last_skipped_remote), 2)
+            skipped_files = list(prod_storage.prod_dir.glob("skipped-*.json"))
+            self.assertEqual(len(skipped_files), 1)
+            archived = json.loads(skipped_files[0].read_text(encoding="utf-8"))
+            self.assertEqual(archived["source"], "remote")
+            self.assertEqual(archived["skippedCount"], 2)
+
+    def test_skip_patch_when_unchanged_and_patch_once_when_changed_or_missing(self) -> None:
+        sync = GitHubGistSync()
+        base_jar = create_default_first_jar()
+        base_jar.entries["2026-12-14"] = _make_entry(
+            "2026-12-14", "동일한 기록", "2026-12-14T10:00:00Z"
+        )
+        local_state = AppState(jars=[base_jar])
+
+        # 1) Unchanged remote (even with shuffled top-level key order) -> 0 PATCH calls, last_synced_at updated
+        remote_dict_shuffled = {
+            "jars": local_state.to_dict()["jars"],
+            "settings": local_state.to_dict()["settings"],
+            "schemaVersion": local_state.to_dict()["schemaVersion"],
+        }
+        calls_unchanged: list[str] = []
+
+        def fake_unchanged(req, timeout=12.0):
+            calls_unchanged.append(req.get_method())
+            if req.get_method() == "GET":
+                return _FakeHTTPResponse(
+                    {
+                        "id": "gist_same",
+                        "files": {
+                            GIST_FILENAME: {
+                                "content": json.dumps(remote_dict_shuffled, ensure_ascii=False),
+                                "truncated": False,
+                            }
+                        },
+                    }
+                )
+            raise AssertionError("PATCH must NOT be called when merged equals remote")
+
+        cfg1 = SyncConfig(enabled=True, gist_id="gist_same", token="ghp_tok", last_synced_at=None)
+        with patch("urllib.request.urlopen", side_effect=fake_unchanged):
+            ok1, merged1, err1 = sync.sync_roundtrip(cfg1, local_state)
+        self.assertTrue(ok1, err1)
+        self.assertIsNotNone(merged1)
+        self.assertEqual(calls_unchanged, ["GET"])
+        self.assertTrue(sync.last_push_skipped)
+        self.assertIsNotNone(cfg1.last_synced_at)
+
+        # 2) Changed local -> exactly 1 PATCH call
+        changed_local = AppState.from_dict(local_state.to_dict())
+        changed_local.jars[0].entries["2026-12-15"] = _make_entry(
+            "2026-12-15", "새 메모", "2026-12-15T12:00:00Z"
+        )
+        calls_changed: list[str] = []
+
+        def fake_changed(req, timeout=12.0):
+            calls_changed.append(req.get_method())
+            if req.get_method() == "GET":
+                return _FakeHTTPResponse(
+                    {
+                        "id": "gist_same",
+                        "files": {
+                            GIST_FILENAME: {
+                                "content": json.dumps(remote_dict_shuffled, ensure_ascii=False),
+                                "truncated": False,
+                            }
+                        },
+                    }
+                )
+            if req.get_method() == "PATCH":
+                return _FakeHTTPResponse({"id": "gist_same"})
+            raise AssertionError(f"Unexpected method: {req.get_method()}")
+
+        cfg2 = SyncConfig(enabled=True, gist_id="gist_same", token="ghp_tok")
+        with patch("urllib.request.urlopen", side_effect=fake_changed):
+            ok2, merged2, err2 = sync.sync_roundtrip(cfg2, changed_local)
+        self.assertTrue(ok2, err2)
+        self.assertIsNotNone(merged2)
+        self.assertEqual(calls_changed, ["GET", "PATCH"])
+        self.assertFalse(sync.last_push_skipped)
+
+        # 3) Remote store file completely missing in Gist (even when local is empty) -> 1 PATCH upload
+        calls_missing: list[str] = []
+
+        def fake_missing(req, timeout=12.0):
+            calls_missing.append(req.get_method())
+            if req.get_method() == "GET":
+                return _FakeHTTPResponse({"id": "gist_empty", "files": {}})
+            if req.get_method() == "PATCH":
+                return _FakeHTTPResponse({"id": "gist_empty"})
+            raise AssertionError(f"Unexpected method: {req.get_method()}")
+
+        cfg3 = SyncConfig(enabled=True, gist_id="gist_empty", token="ghp_tok")
+        with patch("urllib.request.urlopen", side_effect=fake_missing):
+            ok3, merged3, err3 = sync.sync_roundtrip(cfg3, AppState())
+        self.assertTrue(ok3, err3)
+        self.assertIsNotNone(merged3)
+        self.assertEqual(calls_missing, ["GET", "PATCH"])
+        self.assertFalse(sync.last_push_skipped)
+
+    def test_gist_revision_history_notice_present_in_mac_mobile_and_readmes(self) -> None:
+        from app.sync_coordinator import SYNC_GIST_REVISION_NOTICE
+
+        expected = "삭제한 기록은 앱과 최신 Gist에서는 지워지지만, Gist 수정 이력에는 남을 수 있습니다"
+        self.assertIn(expected, SYNC_GIST_REVISION_NOTICE)
+
+        repo_root = Path(__file__).resolve().parents[2]
+        targets = [
+            repo_root / "day-in-a-jar" / "app" / "sync_coordinator.py",
+            repo_root / "day-in-a-jar" / "README.md",
+            repo_root / "day-in-a-jar-mobile" / "index.html",
+            repo_root / "day-in-a-jar-mobile" / "README.md",
+        ]
+        for path in targets:
+            self.assertTrue(path.is_file(), f"Missing target file: {path}")
+            content = path.read_text(encoding="utf-8")
+            self.assertIn(expected, content, f"Missing Gist revision notice in {path}")
 
 
 if __name__ == "__main__":

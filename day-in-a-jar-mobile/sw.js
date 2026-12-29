@@ -1,4 +1,4 @@
-const CACHE_NAME = "day-in-a-jar-mobile-v5";
+const CACHE_NAME = "day-in-a-jar-mobile-v6";
 const PRECACHE_URLS = [
   "./",
   "./index.html",

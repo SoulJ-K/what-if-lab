@@ -272,6 +272,9 @@ class TestStorageAndIsolation(unittest.TestCase):
             self.assertTrue(ok, err)
 
             # Create an older valid backup and a newer corrupt backup
+            if store.backup_dir.exists():
+                for existing_bp in store.backup_dir.glob("store-*.json"):
+                    existing_bp.unlink()
             store.backup_dir.mkdir(parents=True, exist_ok=True)
             valid_backup = store.backup_dir / "store-2026-12-16.json"
             valid_backup.write_text(store.store_path.read_text(encoding="utf-8"), encoding="utf-8")
@@ -341,6 +344,193 @@ class TestStorageAndIsolation(unittest.TestCase):
             self.assertFalse(store.needs_first_jar_setup)
             self.assertEqual(len(reloaded.jars), 1)
             self.assertEqual(reloaded.jars[0].name, "내 병")
+
+    def test_daily_backup_on_save_and_day_change_keeps_max_five(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StorageManager(mode="prod", base_dir=Path(tmp))
+            jar = create_jar("백업 테스트", "2026-12-01", end_date=None)
+            state = AppState(jars=[jar])
+
+            # Day 1: multiple saves produce only 1 backup (keeping first snapshot of the day)
+            with mock.patch("app.storage.today_str", return_value="2026-12-01"):
+                ok, err = store.save(state)
+                self.assertTrue(ok, err)
+                day1_backup = store.backup_dir / "store-2026-12-01.json"
+                self.assertTrue(day1_backup.is_file())
+                first_snapshot = day1_backup.read_text(encoding="utf-8")
+
+                jar.name = "백업 테스트 수정"
+                ok2, err2 = store.save(state)
+                self.assertTrue(ok2, err2)
+                self.assertEqual(len(list(store.backup_dir.glob("store-*.json"))), 1)
+                self.assertEqual(day1_backup.read_text(encoding="utf-8"), first_snapshot)
+
+            # Days 2..6 without restarting app: new backup per day, max 5 retained
+            for d in ("2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06"):
+                with mock.patch("app.storage.today_str", return_value=d):
+                    jar.name = f"백업 {d}"
+                    ok, err = store.save(state)
+                    self.assertTrue(ok, err)
+
+            backups = sorted(p.name for p in store.backup_dir.glob("store-*.json"))
+            self.assertEqual(
+                backups,
+                [
+                    "store-2026-12-02.json",
+                    "store-2026-12-03.json",
+                    "store-2026-12-04.json",
+                    "store-2026-12-05.json",
+                    "store-2026-12-06.json",
+                ],
+            )
+
+            # Midnight rollover helper creates next day's backup even without saving
+            store.ensure_daily_backup(date_str="2026-12-07")
+            backups_after_midnight = sorted(p.name for p in store.backup_dir.glob("store-*.json"))
+            self.assertEqual(len(backups_after_midnight), 5)
+            self.assertNotIn("store-2026-12-02.json", backups_after_midnight)
+            self.assertIn("store-2026-12-07.json", backups_after_midnight)
+
+    def test_daily_backup_never_created_in_test_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            test_store = StorageManager(mode="test", base_dir=base)
+            state = AppState(jars=[create_jar("테스트 병", "2026-12-01", end_date=None)])
+            ok, err = test_store.save(state)
+            self.assertTrue(ok, err)
+            test_store.ensure_daily_backup(date_str="2026-12-29")
+            self.assertFalse(test_store.backup_dir.exists())
+
+    def test_daily_backup_failure_does_not_break_save(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StorageManager(mode="prod", base_dir=Path(tmp))
+            state = AppState(jars=[create_jar("안전 저장", "2026-12-01", end_date=None)])
+            with mock.patch("app.storage.shutil.copy2", side_effect=OSError("disk full")):
+                ok, err = store.save(state)
+            self.assertTrue(ok, err)
+            self.assertTrue(store.store_path.is_file())
+
+    def test_partial_bad_jar_skips_only_bad_jar_and_preserves_skipped_file_across_saves(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StorageManager(mode="prod", base_dir=Path(tmp))
+            good_jar = create_jar("살아남을 병", "2026-12-01", end_date="2026-12-31")
+            state = AppState(jars=[good_jar])
+            ok, err, _ = upsert_entry_atomic(
+                store,
+                state,
+                good_jar.id,
+                "2026-12-16",
+                "백업 이후 새로 쓴 소중한 기록",
+                self.skin.interior_polygon,
+                self.skin.moss_top_y,
+                today="2026-12-16",
+            )
+            self.assertTrue(ok, err)
+
+            # Inject a malformed second jar (endDate < startDate) directly into store.json
+            raw_payload = json.loads(store.store_path.read_text(encoding="utf-8"))
+            bad_jar_raw = {
+                "id": "jar_bad_period",
+                "name": "기간이 꼬인 병",
+                "startDate": "2026-12-20",
+                "endDate": "2026-12-01",
+                "status": "active",
+                "entries": {"2026-12-10": {"date": "2026-12-10", "text": "잘못된 병 안의 메모"}},
+            }
+            raw_payload["jars"].append(bad_jar_raw)
+            store.store_path.write_text(json.dumps(raw_payload, ensure_ascii=False), encoding="utf-8")
+
+            reloaded = store.load()
+            # Must NOT trigger full corrupt rollback
+            self.assertIsNone(store.last_corrupt_path)
+            self.assertIsNone(store.last_recovery_notice)
+            # Good jar & its entry survive intact!
+            self.assertEqual(len(reloaded.jars), 1)
+            self.assertEqual(reloaded.jars[0].id, good_jar.id)
+            self.assertEqual(reloaded.jars[0].entries["2026-12-16"].text, "백업 이후 새로 쓴 소중한 기록")
+
+            # Skipped jar archived to skipped-<timestamp>.json with user-facing calm notice
+            self.assertIsNotNone(store.last_skipped_path)
+            self.assertIsNotNone(store.last_skipped_notice)
+            assert store.last_skipped_path is not None
+            assert store.last_skipped_notice is not None
+            self.assertTrue(store.last_skipped_path.name.startswith("skipped-"))
+            self.assertIn("따로 보관", store.last_skipped_notice)
+            archived_data = json.loads(store.last_skipped_path.read_text(encoding="utf-8"))
+            self.assertEqual(archived_data["skippedCount"], 1)
+            self.assertEqual(archived_data["items"][0]["kind"], "jar")
+            self.assertEqual(archived_data["items"][0]["raw"]["id"], "jar_bad_period")
+
+            # Subsequent save MUST NOT erase or overwrite the archived skipped-<timestamp>.json
+            ok2, err2, _ = upsert_entry_atomic(
+                store,
+                reloaded,
+                good_jar.id,
+                "2026-12-17",
+                "다음 저장 테스트",
+                self.skin.interior_polygon,
+                self.skin.moss_top_y,
+                today="2026-12-17",
+            )
+            self.assertTrue(ok2, err2)
+            self.assertTrue(store.last_skipped_path.is_file())
+            archived_after_save = json.loads(store.last_skipped_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                archived_after_save["items"][0]["raw"]["entries"]["2026-12-10"]["text"],
+                "잘못된 병 안의 메모",
+            )
+
+    def test_partial_bad_entry_skips_only_bad_entry_and_keeps_siblings(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StorageManager(mode="prod", base_dir=Path(tmp))
+            jar = create_jar("기록 부분 복구 병", "2026-12-01", end_date=None)
+            state = AppState(jars=[jar])
+            upsert_entry_atomic(
+                store,
+                state,
+                jar.id,
+                "2026-12-10",
+                "정상 기록 1",
+                self.skin.interior_polygon,
+                self.skin.moss_top_y,
+                today="2026-12-16",
+            )
+            upsert_entry_atomic(
+                store,
+                state,
+                jar.id,
+                "2026-12-12",
+                "정상 기록 2",
+                self.skin.interior_polygon,
+                self.skin.moss_top_y,
+                today="2026-12-16",
+            )
+
+            raw_payload = json.loads(store.store_path.read_text(encoding="utf-8"))
+            raw_payload["jars"][0]["entries"]["2026-99-99"] = {
+                "date": "2026-99-99",
+                "text": "날짜가 깨진 기록",
+                "firefly": {"u": 0.5, "v": 0.5},
+            }
+            store.store_path.write_text(json.dumps(raw_payload, ensure_ascii=False), encoding="utf-8")
+
+            reloaded = store.load()
+            self.assertIsNone(store.last_corrupt_path)
+            self.assertEqual(sorted(reloaded.jars[0].entries.keys()), ["2026-12-10", "2026-12-12"])
+            assert store.last_skipped_path is not None
+            archived = json.loads(store.last_skipped_path.read_text(encoding="utf-8"))
+            self.assertEqual(archived["skippedCount"], 1)
+            self.assertEqual(archived["items"][0]["kind"], "entry")
+            self.assertEqual(archived["items"][0]["date"], "2026-99-99")
+            self.assertEqual(archived["items"][0]["raw"]["text"], "날짜가 깨진 기록")
 
     def test_flock_single_instance_lock_prevents_duplicate(self) -> None:
         import fcntl

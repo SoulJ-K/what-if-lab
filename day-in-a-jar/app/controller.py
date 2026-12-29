@@ -671,6 +671,17 @@ class DayInAJarController(NSObject):
             alert.setInformativeText_(notice)
             alert.addButtonWithTitle_("확인")
             alert.runModal()
+        if self._mode == "prod" and self.storage.last_skipped_notice:
+            skip_notice = self.storage.last_skipped_notice
+            self.storage.last_skipped_notice = None
+            print(f"⚠️ {skip_notice}", flush=True)
+            NSApp.activateIgnoringOtherApps_(True)
+            alert = NSAlert.alloc().init()
+            alert.setAlertStyle_(NSAlertStyleWarning)
+            alert.setMessageText_("일부 항목을 따로 보관했습니다")
+            alert.setInformativeText_(skip_notice)
+            alert.addButtonWithTitle_("확인")
+            alert.runModal()
         # Prompt for first jar name & period when starting on a brand-new empty store
         if self._mode == "prod" and self.storage.needs_first_jar_setup and not self.state.jars:
             self.storage.needs_first_jar_setup = False
@@ -996,11 +1007,17 @@ class DayInAJarController(NSObject):
             self._glow_panel = None
             return
 
+        changed = False
+
         def _on_change() -> None:
+            nonlocal changed
+            changed = True
             self._save_state()
 
         def _on_close() -> None:
             self._glow_panel = None
+            if changed:
+                self._trigger_background_sync_if_enabled()
 
         self._glow_panel = GlowSettingsPanel(self.state.firefly_config, _on_change, _on_close)
         self._glow_panel.show()
@@ -1105,6 +1122,8 @@ class DayInAJarController(NSObject):
             for jar in self.state.jars:
                 if jar.status == "active":
                     self.engine.trigger_midnight_rollover(jar.id, old_day, now_day)
+            if self._mode == "prod":
+                self.storage.ensure_daily_backup(date_str=now_day)
 
     def tick_(self, timer):
         now_mono = time.monotonic()

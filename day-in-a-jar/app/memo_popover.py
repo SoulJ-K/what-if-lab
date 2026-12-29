@@ -998,6 +998,7 @@ class GlowSettingsPanel:
         self.config.today_brightness = float(self._s_today.doubleValue())
         self.config.past_max_brightness = float(self._s_past.doubleValue())
         self.config.glow_radius_pt = float(self._s_glow.doubleValue())
+        self.config.updated_at = utc_now_iso()
         self.config.normalize()
         self._on_change()
 

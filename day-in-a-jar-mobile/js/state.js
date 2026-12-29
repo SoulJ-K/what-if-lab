@@ -2,6 +2,7 @@
 // Constants, v0.3 Jar Geometry, Date/Geometry Helpers & Local Persistence
 // ============================================================================
 export const STORE_KEY = "day_in_a_jar_store_v1";
+export const SKIPPED_ARCHIVE_KEY = "day_in_a_jar_skipped_archive_v1";
 export const SYNC_CFG_KEY = "day_in_a_jar_sync_cfg";
 export const UI_PREF_KEY = "day_in_a_jar_mobile_prefs";
 export const GIST_FILENAME = "day-in-a-jar-store.json";
@@ -99,16 +100,57 @@ export function defaultFireflyConfig() {
   };
 }
 
-export function migrateState(parsed) {
+export function isValidIsoDate(iso) {
+  if (typeof iso !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false;
+  const [y, m, d] = iso.split("-").map(Number);
+  const dt = new Date(y, m - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+}
+
+function archiveSkippedItemsInLocalStorage(skipped) {
+  if (!skipped || skipped.length === 0 || typeof localStorage === "undefined") return;
+  try {
+    const existing = JSON.parse(localStorage.getItem(SKIPPED_ARCHIVE_KEY) || "[]");
+    const list = Array.isArray(existing) ? existing : [];
+    list.push({ archivedAt: utcNowIso(), items: skipped });
+    while (list.length > 20) list.shift();
+    localStorage.setItem(SKIPPED_ARCHIVE_KEY, JSON.stringify(list));
+  } catch {
+    // Never fail state loading on archive write error
+  }
+}
+
+export function migrateState(parsed, skippedOut = null) {
   const now = utcNowIso();
   const out = parsed && typeof parsed === "object" ? parsed : {};
   const rawVer = Number(out.schemaVersion || 1);
   out.schemaVersion = Math.max(Number.isFinite(rawVer) ? rawVer : 1, SCHEMA_VERSION);
-  if (!out.settings || !out.settings.firefly) {
+  if (!out.settings || !out.settings.firefly || typeof out.settings.firefly !== "object") {
     out.settings = { ...(out.settings || {}), firefly: defaultFireflyConfig() };
+  } else {
+    const def = defaultFireflyConfig();
+    const fc = { ...def, ...out.settings.firefly };
+    if (fc.updatedAt) {
+      fc.updatedAt = normalizeIsoUtc(fc.updatedAt);
+    } else {
+      delete fc.updatedAt;
+    }
+    out.settings = { ...out.settings, firefly: fc };
   }
   if (!Array.isArray(out.jars)) out.jars = [];
-  for (const jar of out.jars) {
+  const validJars = [];
+  const skipped = Array.isArray(skippedOut) ? skippedOut : [];
+
+  for (let idx = 0; idx < out.jars.length; idx++) {
+    const jar = out.jars[idx];
+    if (!jar || typeof jar !== "object" || !isValidIsoDate(jar.startDate)) {
+      skipped.push({ kind: "jar", index: idx, reason: "invalid startDate", raw: jar });
+      continue;
+    }
+    if (jar.endDate != null && (!isValidIsoDate(jar.endDate) || jar.endDate < jar.startDate)) {
+      skipped.push({ kind: "jar", index: idx, jarId: jar.id, reason: "invalid endDate", raw: jar });
+      continue;
+    }
     jar.createdAt = normalizeIsoUtc(jar.createdAt) || now;
     jar.archivedAt = jar.archivedAt ? normalizeIsoUtc(jar.archivedAt) : null;
     if (jar.deletedAt) {
@@ -118,18 +160,42 @@ export function migrateState(parsed) {
     }
     const latest = [jar.deletedAt || "", jar.archivedAt || "", jar.createdAt || ""].sort().pop();
     jar.updatedAt = jar.updatedAt ? normalizeIsoUtc(jar.updatedAt) : latest;
-    if (!jar.entries || typeof jar.entries !== "object") jar.entries = {};
-    for (const [d, entry] of Object.entries(jar.entries)) {
-      if (!entry || typeof entry !== "object") continue;
-      entry.date = entry.date || d;
-      entry.createdAt = normalizeIsoUtc(entry.createdAt) || now;
-      entry.updatedAt = normalizeIsoUtc(entry.updatedAt) || entry.createdAt;
-      if (entry.deletedAt) {
-        entry.deletedAt = normalizeIsoUtc(entry.deletedAt);
-      } else {
-        delete entry.deletedAt;
+    const rawEntries = jar.entries;
+    const validEntries = {};
+    if (rawEntries && typeof rawEntries === "object" && !Array.isArray(rawEntries)) {
+      for (const [d, entry] of Object.entries(rawEntries)) {
+        if (!entry || typeof entry !== "object") {
+          skipped.push({ kind: "entry", jarId: jar.id, date: d, reason: "entry not object", raw: entry });
+          continue;
+        }
+        const dateVal = entry.date || d;
+        if (!isValidIsoDate(dateVal)) {
+          skipped.push({ kind: "entry", jarId: jar.id, date: d, reason: "invalid entry date", raw: entry });
+          continue;
+        }
+        entry.date = dateVal;
+        entry.createdAt = normalizeIsoUtc(entry.createdAt) || now;
+        entry.updatedAt = normalizeIsoUtc(entry.updatedAt) || entry.createdAt;
+        if (entry.deletedAt) {
+          entry.deletedAt = normalizeIsoUtc(entry.deletedAt);
+        } else {
+          delete entry.deletedAt;
+        }
+        if (!entry.firefly || typeof entry.firefly !== "object" || !Number.isFinite(Number(entry.firefly.u))) {
+          entry.firefly = makeFireflyState(0.5, 0.62, false);
+        }
+        validEntries[dateVal] = entry;
       }
+    } else if (rawEntries != null) {
+      skipped.push({ kind: "entries", jarId: jar.id, reason: "entries not object", raw: rawEntries });
     }
+    jar.entries = validEntries;
+    validJars.push(jar);
+  }
+
+  out.jars = validJars;
+  if (skipped.length > 0) {
+    archiveSkippedItemsInLocalStorage(skipped);
   }
   return out;
 }

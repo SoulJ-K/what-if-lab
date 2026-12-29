@@ -55,7 +55,8 @@ python3 -m venv .venv
 
 ---
 
-## 데이터 저장 위치 & 테스트 모드
+## 데이터 저장 위치 · 동기화 · 테스트 모드
 
-- **실제 기록 데이터**: `~/Library/Application Support/DayInAJar/prod/store.json` (자동 백업 `backups/` 포함)
+- **실제 기록 데이터**: `~/Library/Application Support/DayInAJar/prod/store.json` (하루 1개·최대 5개 자동 백업 `backups/` 포함)
+- **아이폰 동기화 (선택 · Private Gist)**: 상단 메뉴바 `🔄 iPhone 동기화 → ⚙️ 동기화 설정...`에서 비공개 GitHub Gist로 맥과 아이폰 기록을 맞출 수 있습니다. GitHub 토큰은 macOS 키체인에 안전하게 보관되며, **삭제한 기록은 앱과 최신 Gist에서는 지워지지만, Gist 수정 이력에는 남을 수 있습니다.** (이전 수정 이력까지 완전히 지우고 싶다면 GitHub Gist 페이지에서 해당 Gist를 직접 삭제하면 됩니다.)
 - **개발 테스트 모드**: 상단 메뉴바 또는 유리병 우클릭 → `🧪 개발자 테스트 모드`에서 `2마리 / 10마리 / 50마리 / 108마리 / 여러 병 동시에 보기 (3개)` 프리셋을 바로 확인할 수 있습니다. 테스트 모드는 메모리 기반 샌드박스로 완전히 분리되어 실제 기록을 절대 덮어쓰지 않습니다.

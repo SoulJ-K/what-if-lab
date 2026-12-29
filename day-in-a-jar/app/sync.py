@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Protocol
 
-from .models import SCHEMA_VERSION, AppState, Entry, Jar, normalize_iso_utc, utc_now_iso
+from .models import SCHEMA_VERSION, AppState, Entry, FireflyConfig, Jar, normalize_iso_utc, utc_now_iso
 from .storage import StorageManager
 
 
@@ -293,6 +293,31 @@ def _merge_jar(local_jar: Jar, remote_jar: Jar) -> Jar:
     )
 
 
+def _merge_firefly_config(
+    local_cfg: Optional[FireflyConfig],
+    remote_cfg: Optional[FireflyConfig],
+) -> FireflyConfig:
+    """Merge FireflyConfig by updatedAt LWW, preferring non-default values when both lack updatedAt."""
+    if local_cfg is None and remote_cfg is None:
+        return FireflyConfig()
+    if local_cfg is None:
+        return copy.deepcopy(remote_cfg)  # type: ignore[arg-type]
+    if remote_cfg is None:
+        return copy.deepcopy(local_cfg)
+
+    l_ts = normalize_iso_utc(local_cfg.updated_at) or ""
+    r_ts = normalize_iso_utc(remote_cfg.updated_at) or ""
+    if r_ts > l_ts:
+        return copy.deepcopy(remote_cfg)
+    if l_ts > r_ts:
+        return copy.deepcopy(local_cfg)
+
+    default_vals = FireflyConfig().values_tuple()
+    if local_cfg.values_tuple() == default_vals and remote_cfg.values_tuple() != default_vals:
+        return copy.deepcopy(remote_cfg)
+    return copy.deepcopy(local_cfg)
+
+
 def merge_app_states(local: AppState, remote: AppState) -> AppState:
     """Deterministic per-jar & per-date last-write-wins merge preserving Mac desktop layouts."""
     remote_by_id = {j.id: j for j in remote.jars}
@@ -311,12 +336,33 @@ def merge_app_states(local: AppState, remote: AppState) -> AppState:
         if r_jar.id not in seen_ids:
             merged_jars.append(copy.deepcopy(r_jar))
 
-    cfg = copy.deepcopy(local.firefly_config) if local.firefly_config is not None else copy.deepcopy(remote.firefly_config)
+    cfg = _merge_firefly_config(local.firefly_config, remote.firefly_config)
     return AppState(
         schema_version=max(local.schema_version, remote.schema_version, SCHEMA_VERSION),
         firefly_config=cfg,
         jars=merged_jars,
         show_menubar_icon=local.show_menubar_icon,
+    )
+
+
+def _normalize_for_canonical(value: Any) -> Any:
+    """Normalize whole-number floats (e.g. 120.0 -> 120) so Python and JS JSON match identically."""
+    if isinstance(value, dict):
+        return {str(k): _normalize_for_canonical(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_for_canonical(v) for v in value]
+    if isinstance(value, float) and not isinstance(value, bool) and value.is_integer():
+        return int(value)
+    return value
+
+
+def canonical_state_json(data: dict[str, Any]) -> str:
+    """Return deterministic key-sorted JSON string for remote equality comparison."""
+    return json.dumps(
+        _normalize_for_canonical(data),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
     )
 
 
@@ -347,6 +393,14 @@ class GitHubGistSync:
     def __init__(self, api_base: str = GITHUB_API_BASE, timeout_sec: float = 12.0) -> None:
         self.api_base = api_base.rstrip("/")
         self.timeout_sec = timeout_sec
+        self.last_skipped_remote: list[dict[str, Any]] = []
+        self.last_remote_raw_dict: Optional[dict[str, Any]] = None
+        self.last_push_skipped: bool = False
+
+    def _is_same_as_remote(self, merged: AppState) -> bool:
+        if self.last_remote_raw_dict is None:
+            return False
+        return canonical_state_json(merged.to_dict()) == canonical_state_json(self.last_remote_raw_dict)
 
     def _headers(self, token: str) -> dict[str, str]:
         return {
@@ -412,6 +466,8 @@ class GitHubGistSync:
         cfg: SyncConfig,
     ) -> tuple[bool, Optional[AppState], Optional[str]]:
         """Fetch and parse AppState from the configured private GitHub Gist."""
+        self.last_skipped_remote = []
+        self.last_remote_raw_dict = None
         if not cfg.is_configured():
             return (False, None, "Gist ID와 GitHub 토큰을 먼저 설정해 주세요.")
 
@@ -446,7 +502,15 @@ class GitHubGistSync:
 
         try:
             parsed = json.loads(content)
-            return (True, AppState.from_dict(parsed), None)
+            if not isinstance(parsed, dict):
+                raise ValueError("최상위 형식이 객체(dict)가 아닙니다.")
+            if "jars" in parsed and not isinstance(parsed.get("jars"), list):
+                raise ValueError("jars 필드가 배열(list)이 아닙니다.")
+            skipped_remote: list[dict[str, Any]] = []
+            state = AppState.from_dict(parsed, skipped_out=skipped_remote)
+            self.last_remote_raw_dict = parsed
+            self.last_skipped_remote = skipped_remote
+            return (True, state, None)
         except Exception as exc:
             return (False, None, _sanitize_error_message(f"원격 데이터 형식이 올바르지 않아요: {exc}", cfg.token))
 
@@ -472,7 +536,7 @@ class GitHubGistSync:
         cfg: SyncConfig,
         local_state: AppState,
     ) -> tuple[bool, Optional[AppState], Optional[str]]:
-        """Background-safe sync: fetch -> merge with snapshot -> push merged.
+        """Background-safe sync: fetch -> merge with snapshot -> push merged (if changed).
 
         Does NOT write to local StorageManager so disk writes stay strictly on the main thread.
         """
@@ -485,6 +549,12 @@ class GitHubGistSync:
 
         merged = merge_app_states(local_state, remote_state)
 
+        if self._is_same_as_remote(merged):
+            self.last_push_skipped = True
+            cfg.last_synced_at = utc_now_iso()
+            return (True, merged, None)
+
+        self.last_push_skipped = False
         ok_push, push_err = self.push_state(cfg, merged)
         if not ok_push:
             return (False, merged, push_err)
@@ -498,7 +568,7 @@ class GitHubGistSync:
         storage: StorageManager,
         local_state: AppState,
     ) -> tuple[bool, Optional[AppState], Optional[str]]:
-        """Run full sync cycle: fetch -> merge -> atomic local save -> push -> update last_synced_at."""
+        """Run full sync cycle: fetch -> merge -> atomic local save -> push (if changed) -> update last_synced_at."""
         if storage.mode != "prod":
             return (False, None, "테스트 모드에서는 동기화를 실행하지 않아요.")
         if not cfg.is_configured():
@@ -508,12 +578,21 @@ class GitHubGistSync:
         if not ok_fetch or remote_state is None:
             return (False, None, fetch_err)
 
+        if self.last_skipped_remote:
+            storage.archive_skipped_items(self.last_skipped_remote, source="remote")
+
         merged = merge_app_states(local_state, remote_state)
 
         ok_save, save_err = storage.save(merged)
         if not ok_save:
             return (False, None, save_err or "병합된 데이터를 로컬에 저장하지 못했어요.")
 
+        if self._is_same_as_remote(merged):
+            self.last_push_skipped = True
+            cfg.last_synced_at = utc_now_iso()
+            return (True, merged, None)
+
+        self.last_push_skipped = False
         ok_push, push_err = self.push_state(cfg, merged)
         if not ok_push:
             return (False, merged, push_err)

@@ -23,6 +23,10 @@ from Cocoa import (
 from .models import AppState, utc_now_iso
 from .sync import SyncConfig, merge_app_states, save_sync_config
 
+SYNC_GIST_REVISION_NOTICE = (
+    "삭제한 기록은 앱과 최신 Gist에서는 지워지지만, Gist 수정 이력에는 남을 수 있습니다."
+)
+
 
 def run_sync_in_background(controller, manual: bool = False) -> None:
     """Launch background Private Gist sync roundtrip (no disk writes off main thread)."""
@@ -49,6 +53,7 @@ def run_sync_in_background(controller, manual: bool = False) -> None:
             "last_synced_at": cfg_copy.last_synced_at,
             "manual": manual,
             "start_revision": start_revision,
+            "skipped_remote": list(controller._sync_client.last_skipped_remote),
         }
         controller.performSelectorOnMainThread_withObject_waitUntilDone_(
             "onSyncCompleted:", payload, False
@@ -72,6 +77,9 @@ def handle_sync_completed(controller, payload: dict) -> None:
         controller._sync_config.last_synced_at = payload.get("last_synced_at")
         save_sync_config(controller._sync_config)
         if controller._mode == "prod":
+            skipped_remote = payload.get("skipped_remote") or []
+            if skipped_remote:
+                controller.storage.archive_skipped_items(skipped_remote, source="remote")
             old_snapshot = controller.state.to_dict()
             final_merged = merge_app_states(controller.state, merged)
             ok_save, save_err = controller.storage.save(final_merged)
@@ -118,7 +126,8 @@ def open_sync_config_dialog(controller) -> None:
     alert.setInformativeText_(
         "비공개 GitHub Gist로 맥북과 아이폰을 동기화합니다.\n"
         "Gist ID를 비워 두면 새 비공개 Gist를 자동으로 생성합니다.\n"
-        "(토큰은 macOS 키체인에 안전하게 보관됩니다.)"
+        "(토큰은 macOS 키체인에 안전하게 보관됩니다.)\n\n"
+        f"안내: {SYNC_GIST_REVISION_NOTICE}"
     )
     alert.addButtonWithTitle_("저장 및 연결")
     alert.addButtonWithTitle_("취소")

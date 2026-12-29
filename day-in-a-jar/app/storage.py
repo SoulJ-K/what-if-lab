@@ -9,7 +9,7 @@ import shutil
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from .assets import SkinManifest
 from .firefly_engine import create_firefly_state
@@ -72,6 +72,8 @@ class StorageManager:
         self.backup_dir = self.prod_dir / "backups"
         self.last_recovery_notice: Optional[str] = None
         self.last_corrupt_path: Optional[Path] = None
+        self.last_skipped_notice: Optional[str] = None
+        self.last_skipped_path: Optional[Path] = None
         self.needs_first_jar_setup: bool = False
 
         self._assert_isolation()
@@ -95,6 +97,52 @@ class StorageManager:
             idx += 1
         shutil.move(str(self.store_path), str(candidate))
         return candidate
+
+    def archive_skipped_items(
+        self,
+        skipped_items: list[dict[str, Any]],
+        source: str = "local",
+    ) -> Optional[Path]:
+        """Atomically persist skipped jars/entries to skipped-<timestamp>.json without deleting anything."""
+        if not skipped_items or self.in_memory:
+            return None
+        self._assert_isolation()
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        self.active_dir.mkdir(parents=True, exist_ok=True)
+        candidate = self.active_dir / f"skipped-{stamp}.json"
+        idx = 1
+        while candidate.exists():
+            candidate = self.active_dir / f"skipped-{stamp}-{idx}.json"
+            idx += 1
+
+        payload = json.dumps(
+            {
+                "archivedAt": utc_now_iso(),
+                "source": source,
+                "skippedCount": len(skipped_items),
+                "items": skipped_items,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        tmp_path: Optional[Path] = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".skipped.",
+                suffix=".tmp",
+                dir=str(self.active_dir),
+            )
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+                tmp_file.write(payload)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, candidate)
+            return candidate
+        except OSError:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            return None
 
     def _restore_from_latest_backup(self) -> tuple[Optional[AppState], Optional[Path]]:
         """Try loading rolling backups newest-first; return (state, backup_path) on first valid one."""
@@ -122,6 +170,8 @@ class StorageManager:
         self._assert_isolation()
         self.last_recovery_notice = None
         self.last_corrupt_path = None
+        self.last_skipped_notice = None
+        self.last_skipped_path = None
         self.needs_first_jar_setup = False
 
         if self.in_memory:
@@ -144,8 +194,9 @@ class StorageManager:
                 raw = json.load(f)
             if not isinstance(raw, dict):
                 raise ValueError("store.json 최상위 형식이 객체(dict)가 아닙니다.")
-            state = AppState.from_dict(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, KeyError, TypeError):
+            if "jars" in raw and not isinstance(raw.get("jars"), list):
+                raise ValueError("store.json의 jars 필드가 배열(list)이 아닙니다.")
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, OSError):
             corrupt_path = self._archive_corrupt_store()
             self.last_corrupt_path = corrupt_path
             corrupt_name = corrupt_path.name if corrupt_path is not None else "store.corrupt.json"
@@ -166,6 +217,23 @@ class StorageManager:
                 "복구할 정상 백업이 없어 새 상태로 시작했습니다."
             )
             return fallback
+
+        skipped_items: list[dict[str, Any]] = []
+        state = AppState.from_dict(raw, skipped_out=skipped_items)
+        if skipped_items:
+            skipped_path = self.archive_skipped_items(skipped_items, source="local")
+            self.last_skipped_path = skipped_path
+            if skipped_path is not None:
+                # Only rewrite store.json AFTER skipped-<timestamp>.json is safely persisted on disk
+                self.save(state)
+                self.last_skipped_notice = (
+                    f"일부 항목({len(skipped_items)}개)을 읽지 못해 '{skipped_path.name}' 파일로 따로 보관하고, "
+                    "나머지 기록은 정상적으로 불러왔습니다. 같이 확인하면 됩니다."
+                )
+            else:
+                self.last_skipped_notice = (
+                    f"일부 항목({len(skipped_items)}개)을 읽지 못해 건너뛰고 나머지 기록을 불러왔습니다."
+                )
 
         if self.mode == "prod":
             self._write_daily_backup()
@@ -208,6 +276,8 @@ class StorageManager:
                 raise
 
             os.replace(tmp_path, self.store_path)
+            if self.mode == "prod":
+                self._write_daily_backup()
             return (True, None)
         except Exception as exc:
             if tmp_path is not None and tmp_path.exists():
@@ -217,13 +287,17 @@ class StorageManager:
                     pass
             return (False, f"저장에 실패했어요: {exc}")
 
-    def _write_daily_backup(self) -> None:
+    def ensure_daily_backup(self, date_str: Optional[str] = None) -> None:
+        """Create today's rolling backup if missing (no-op in test/in-memory modes)."""
+        self._write_daily_backup(date_str=date_str)
+
+    def _write_daily_backup(self, date_str: Optional[str] = None) -> None:
         """Keep rolling daily backups (up to MAX_ROLLING_BACKUPS) for prod store."""
-        if self.mode != "prod" or not self.store_path.is_file():
+        if self.mode != "prod" or self.in_memory or not self.store_path.is_file():
             return
         try:
             self.backup_dir.mkdir(parents=True, exist_ok=True)
-            backup_file = self.backup_dir / f"store-{today_str()}.json"
+            backup_file = self.backup_dir / f"store-{date_str or today_str()}.json"
             if not backup_file.exists():
                 shutil.copy2(self.store_path, backup_file)
             backups = sorted(self.backup_dir.glob("store-*.json"))
@@ -231,7 +305,7 @@ class StorageManager:
                 oldest = backups.pop(0)
                 oldest.unlink(missing_ok=True)
         except OSError:
-            # Backup failure should never crash app startup
+            # Backup failure should never crash app startup or save
             pass
 
 

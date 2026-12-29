@@ -120,13 +120,61 @@ export function mergeAppStates(local, remote) {
   return {
     schemaVersion: Math.max(normLocal.schemaVersion, normRemote.schemaVersion, SCHEMA_VERSION),
     settings: {
-      firefly:
-        (normLocal.settings && normLocal.settings.firefly) ||
-        (normRemote.settings && normRemote.settings.firefly) ||
-        defaultFireflyConfig(),
+      ...(normRemote.settings || {}),
+      ...(normLocal.settings || {}),
+      firefly: mergeFireflyConfigs(
+        normLocal.settings && normLocal.settings.firefly,
+        normRemote.settings && normRemote.settings.firefly
+      ),
     },
     jars: mergedJars,
   };
+}
+
+function fireflyValuesKey(cfg) {
+  const def = defaultFireflyConfig();
+  const c = { ...def, ...(cfg || {}) };
+  return [
+    Number(c.todayBrightness).toFixed(4),
+    Number(c.pastMaxBrightness).toFixed(4),
+    Number(c.pastMinBrightness).toFixed(4),
+    Number(c.glowRadiusPt).toFixed(2),
+    Number(c.glowIntensity).toFixed(4),
+    Number(c.minBlinkPeriodSec).toFixed(2),
+    Number(c.maxBlinkPeriodSec).toFixed(2),
+  ].join("|");
+}
+
+export function mergeFireflyConfigs(localCfg, remoteCfg) {
+  if (!localCfg && !remoteCfg) return defaultFireflyConfig();
+  if (!localCfg) return structuredClone(remoteCfg);
+  if (!remoteCfg) return structuredClone(localCfg);
+
+  const lTs = normalizeIsoUtc(localCfg.updatedAt);
+  const rTs = normalizeIsoUtc(remoteCfg.updatedAt);
+  if (rTs > lTs) return structuredClone(remoteCfg);
+  if (lTs > rTs) return structuredClone(localCfg);
+
+  const defKey = fireflyValuesKey(defaultFireflyConfig());
+  if (fireflyValuesKey(localCfg) === defKey && fireflyValuesKey(remoteCfg) !== defKey) {
+    return structuredClone(remoteCfg);
+  }
+  return structuredClone(localCfg);
+}
+
+export function canonicalJson(value) {
+  const normalize = (v) => {
+    if (Array.isArray(v)) return v.map(normalize);
+    if (v && typeof v === "object") {
+      const sorted = {};
+      for (const k of Object.keys(v).sort()) {
+        sorted[k] = normalize(v[k]);
+      }
+      return sorted;
+    }
+    return v;
+  };
+  return JSON.stringify(normalize(value));
 }
 
 function mapHttpError(status) {
@@ -175,15 +223,21 @@ export async function syncWithGist(cfg, localState) {
   const gist = await getRes.json();
   const fileObj = gist.files && gist.files[GIST_FILENAME];
   let mergedState = localState;
-  if (fileObj && fileObj.content) {
+  let remoteValidObj = null;
+  if (fileObj && typeof fileObj.content === "string" && fileObj.content.trim()) {
     try {
       const remoteState = JSON.parse(fileObj.content);
-      if (remoteState && Array.isArray(remoteState.jars)) {
+      if (remoteState && typeof remoteState === "object" && Array.isArray(remoteState.jars)) {
+        remoteValidObj = remoteState;
         mergedState = mergeAppStates(localState, remoteState);
       }
     } catch {
       // If remote file is empty/corrupt, push local state cleanly
     }
+  }
+
+  if (remoteValidObj && canonicalJson(mergedState) === canonicalJson(remoteValidObj)) {
+    return { mergedState, gistId, created: false, pushed: false };
   }
 
   const patchRes = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
@@ -200,5 +254,5 @@ export async function syncWithGist(cfg, localState) {
     }),
   });
   if (!patchRes.ok) throw new Error(mapHttpError(patchRes.status));
-  return { mergedState, gistId, created: false };
+  return { mergedState, gistId, created: false, pushed: true };
 }
